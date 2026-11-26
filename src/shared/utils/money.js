@@ -8,11 +8,11 @@ import { ApiError } from './ApiError.js';
  * @returns {number} Non-negative integer piasters.
  */
 export function egpToPiasters(amount) {
-  const isValidType =
-    typeof amount === 'number' ||
-    (typeof amount === 'string' && amount.trim() !== '');
-
-  if (!isValidType) {
+  if (typeof amount === 'string') {
+    if (amount.trim() === '') {
+      throw new ApiError(400, 'Amount must be a valid non-negative number');
+    }
+  } else if (typeof amount !== 'number') {
     throw new ApiError(400, 'Amount must be a valid non-negative number');
   }
 
@@ -28,7 +28,8 @@ export function egpToPiasters(amount) {
     throw new ApiError(400, 'Converted piaster amount exceeds safe integer limits');
   }
 
-  return piasters;
+  // Normalize -0 (from inputs like -0 or "-0") to 0.
+  return piasters === 0 ? 0 : piasters;
 }
 
 /**

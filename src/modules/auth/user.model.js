@@ -1,5 +1,19 @@
 import mongoose from 'mongoose';
 
+/**
+ * Removes sensitive hashes and internal version metadata when serializing User documents.
+ *
+ * @param {unknown} _doc
+ * @param {Record<string, unknown>} ret
+ * @returns {Record<string, unknown>}
+ */
+function stripSensitiveFields(_doc, ret) {
+  delete ret.passwordHash;
+  delete ret.refreshTokenHash;
+  delete ret.__v;
+  return ret;
+}
+
 const userSchema = new mongoose.Schema(
   {
     googleId: {
@@ -51,6 +65,8 @@ const userSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
+    toJSON: { transform: stripSensitiveFields },
+    toObject: { transform: stripSensitiveFields },
   }
 );
 

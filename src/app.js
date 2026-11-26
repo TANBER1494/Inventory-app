@@ -1,10 +1,45 @@
 import cors from 'cors';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env.js';
 import { errorHandler } from './shared/middlewares/errorHandler.js';
+import { sanitize } from './shared/middlewares/sanitize.js';
 import { ApiError } from './shared/utils/ApiError.js';
+
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+
+/**
+ * Builds an IP-based rate limiter with standardized API error responses.
+ *
+ * @param {{ windowMs: number, limit: number, message: string }} options
+ * @returns {import('express-rate-limit').RateLimitRequestHandler}
+ */
+function createRateLimiter({ windowMs, limit, message }) {
+  return rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: {
+      success: false,
+      message,
+    },
+  });
+}
+
+export const globalApiLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MINUTES_MS,
+  limit: 100,
+  message: 'Too many requests from this IP, please try again later.',
+});
+
+export const authRateLimiter = createRateLimiter({
+  windowMs: FIFTEEN_MINUTES_MS,
+  limit: 15,
+  message: 'Too many authentication attempts, please try again later.',
+});
 
 const app = express();
 
@@ -22,6 +57,10 @@ if (env.NODE_ENV !== 'test') {
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
+app.use(sanitize);
+
+app.use('/api', globalApiLimiter);
+app.use('/api/auth', authRateLimiter);
 
 app.get('/api/health', (_req, res) => {
   res.status(200).json({

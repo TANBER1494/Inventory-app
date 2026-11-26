@@ -4,6 +4,7 @@ import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env.js';
+import authRoutes from './modules/auth/auth.routes.js';
 import { errorHandler } from './shared/middlewares/errorHandler.js';
 import { sanitize } from './shared/middlewares/sanitize.js';
 import { ApiError } from './shared/utils/ApiError.js';
@@ -22,6 +23,7 @@ function createRateLimiter({ windowMs, limit, message }) {
     limit,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
+    skip: () => env.NODE_ENV === 'test',
     message: {
       success: false,
       message,
@@ -61,6 +63,7 @@ app.use(sanitize);
 
 app.use('/api', globalApiLimiter);
 app.use('/api/auth', authRateLimiter);
+app.use('/api/auth', authRoutes);
 
 app.get('/api/health', (_req, res) => {
   res.status(200).json({

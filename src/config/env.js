@@ -21,6 +21,10 @@ const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().trim().min(1).default('90d'),
 
   GOOGLE_CLIENT_ID: optionalNonEmptyString,
+  ADMIN_EMAIL: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+    z.string().trim().toLowerCase().email().optional()
+  ),
   FIREBASE_PROJECT_ID: optionalNonEmptyString,
   FIREBASE_CLIENT_EMAIL: optionalNonEmptyString,
   FIREBASE_PRIVATE_KEY: optionalNonEmptyString.transform((val) =>

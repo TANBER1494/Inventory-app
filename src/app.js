@@ -5,6 +5,8 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import { env } from './config/env.js';
 import authRoutes from './modules/auth/auth.routes.js';
+import catalogRoutes from './modules/catalog/catalog.routes.js';
+import storeRoutes from './modules/store/store.routes.js';
 import { errorHandler } from './shared/middlewares/errorHandler.js';
 import { sanitize } from './shared/middlewares/sanitize.js';
 import { ApiError } from './shared/utils/ApiError.js';
@@ -64,6 +66,8 @@ app.use(sanitize);
 app.use('/api', globalApiLimiter);
 app.use('/api/auth', authRateLimiter);
 app.use('/api/auth', authRoutes);
+app.use('/api/catalog', catalogRoutes);
+app.use('/api/store', storeRoutes);
 
 app.get('/api/health', (_req, res) => {
   res.status(200).json({

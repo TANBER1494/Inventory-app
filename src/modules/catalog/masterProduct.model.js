@@ -1,23 +1,5 @@
 import mongoose from 'mongoose';
-
-/**
- * Normalizes a barcode list by trimming each entry, removing empty strings,
- * and deduplicating while preserving insertion order.
- *
- * @param {unknown} barcodes
- * @returns {string[]}
- */
-function normalizeBarcodes(barcodes) {
-  if (!Array.isArray(barcodes)) {
-    return [];
-  }
-
-  const cleaned = barcodes
-    .map((barcode) => (typeof barcode === 'string' ? barcode.trim() : String(barcode ?? '').trim()))
-    .filter(Boolean);
-
-  return [...new Set(cleaned)];
-}
+import { normalizeBarcodes, PRODUCT_UNITS } from '../../shared/utils/product.js';
 
 const masterProductSchema = new mongoose.Schema(
   {
@@ -34,7 +16,7 @@ const masterProductSchema = new mongoose.Schema(
     },
     unit: {
       type: String,
-      enum: ['قطعة', 'كيلو', 'علبة', 'كرتونة', 'لتر'],
+      enum: PRODUCT_UNITS,
       default: 'قطعة',
     },
     barcodes: {

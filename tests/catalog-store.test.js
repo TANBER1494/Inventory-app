@@ -1,0 +1,793 @@
+import assert from 'node:assert/strict';
+import { after, afterEach, describe, it, mock } from 'node:test';
+import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
+
+process.env.NODE_ENV = 'test';
+process.env.JWT_ACCESS_SECRET = 'test_access_secret_1234567890';
+process.env.JWT_ACCESS_EXPIRES_IN = '15m';
+process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_1234567890';
+process.env.JWT_REFRESH_EXPIRES_IN = '90d';
+process.env.MONGODB_URI = 'mongodb://localhost:27017/inventory_app_test';
+process.env.GOOGLE_CLIENT_ID = 'test-google-client-id';
+process.env.ADMIN_EMAIL = 'admin@inventory.eg';
+
+const { default: app } = await import('../src/app.js');
+const { env } = await import('../src/config/env.js');
+const { User } = await import('../src/modules/auth/user.model.js');
+const { MasterProduct } = await import('../src/modules/catalog/masterProduct.model.js');
+const { StoreProduct } = await import('../src/modules/store/storeProduct.model.js');
+
+/**
+ * Evaluates a subset of MongoDB query operators used by catalog/store services.
+ */
+function matchesFilter(record, filter = {}) {
+  for (const [key, condition] of Object.entries(filter)) {
+    if (key === '$or') {
+      const anyMatch = condition.some((subFilter) => matchesFilter(record, subFilter));
+      if (!anyMatch) return false;
+      continue;
+    }
+
+    const value = record[key];
+
+    if (
+      condition &&
+      typeof condition === 'object' &&
+      !Array.isArray(condition) &&
+      !(condition instanceof mongoose.Types.ObjectId) &&
+      !(condition instanceof RegExp)
+    ) {
+      if ('$in' in condition) {
+        const candidates = condition.$in;
+        if (Array.isArray(value)) {
+          if (!value.some((item) => candidates.includes(item))) return false;
+        } else if (!candidates.includes(value)) {
+          return false;
+        }
+      }
+      if ('$ne' in condition) {
+        if (String(value) === String(condition.$ne)) return false;
+      }
+      if ('$gt' in condition) {
+        if (!(value > condition.$gt)) return false;
+      }
+      continue;
+    }
+
+    if (condition instanceof RegExp) {
+      if (Array.isArray(value)) {
+        if (!value.some((item) => condition.test(String(item)))) return false;
+      } else if (!condition.test(String(value ?? ''))) {
+        return false;
+      }
+      continue;
+    }
+
+    if (Array.isArray(value)) {
+      if (!value.includes(condition)) return false;
+      continue;
+    }
+
+    if (value instanceof mongoose.Types.ObjectId || condition instanceof mongoose.Types.ObjectId) {
+      if (String(value) !== String(condition)) return false;
+      continue;
+    }
+
+    if (value !== condition) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Builds a chainable Mongoose-like query wrapper over an array of documents.
+ */
+function createQueryChain(recordsProvider, { single = false } = {}) {
+  let sortSpec = null;
+  let skipCount = 0;
+  let limitCount = null;
+  let selectedFields = null;
+
+  const execute = async () => {
+    let items = await recordsProvider();
+
+    if (sortSpec) {
+      const entries = Object.entries(sortSpec);
+      items = [...items].sort((a, b) => {
+        for (const [field, dir] of entries) {
+          const av = a[field];
+          const bv = b[field];
+          if (av === bv) continue;
+          if (av === undefined || av === null) return dir;
+          if (bv === undefined || bv === null) return -dir;
+          if (av < bv) return -dir;
+          if (av > bv) return dir;
+        }
+        return 0;
+      });
+    }
+
+    if (skipCount > 0) {
+      items = items.slice(skipCount);
+    }
+
+    if (limitCount !== null) {
+      items = items.slice(0, limitCount);
+    }
+
+    if (selectedFields) {
+      // Keep _id always available like Mongoose select
+      void selectedFields;
+    }
+
+    return single ? (items[0] ?? null) : items;
+  };
+
+  const chain = {
+    sort(spec) {
+      sortSpec = spec;
+      return chain;
+    },
+    skip(n) {
+      skipCount = n;
+      return chain;
+    },
+    limit(n) {
+      limitCount = n;
+      return chain;
+    },
+    select(fields) {
+      selectedFields = fields;
+      return chain;
+    },
+    lean() {
+      return chain;
+    },
+    then(onFulfilled, onRejected) {
+      return execute().then(onFulfilled, onRejected);
+    },
+  };
+
+  return chain;
+}
+
+/**
+ * Creates in-memory Mongoose stores for User, MasterProduct, and StoreProduct,
+ * enforcing Mongoose schema validation and partial unique barcode indexes.
+ */
+function createInMemoryDatabase() {
+  const users = new Map();
+  const masterProducts = new Map();
+  const storeProducts = new Map();
+
+  function wrapUser(raw) {
+    if (!raw) return null;
+    const doc = new User(raw);
+    doc._id = raw._id;
+    doc.isNew = false;
+    doc.save = async function saveUser() {
+      const stored = {
+        _id: doc._id,
+        googleId: doc.googleId,
+        email: doc.email,
+        phone: doc.phone,
+        passwordHash: doc.passwordHash,
+        storeName: doc.storeName,
+        role: doc.role,
+        refreshTokenHash: doc.refreshTokenHash,
+        lastSyncedCatalogVersion: doc.lastSyncedCatalogVersion,
+        isActive: doc.isActive,
+        createdAt: raw.createdAt || new Date(),
+        updatedAt: new Date(),
+      };
+      users.set(doc._id.toString(), stored);
+      return doc;
+    };
+    return doc;
+  }
+
+  function wrapMasterProduct(raw) {
+    if (!raw) return null;
+    const doc = new MasterProduct(raw);
+    doc._id = raw._id;
+    doc.isNew = false;
+    doc.save = async function saveMaster() {
+      await doc.validate();
+      const idStr = doc._id.toString();
+      const barcodes = doc.barcodes || [];
+      if (barcodes.length > 0) {
+        for (const [otherId, other] of masterProducts.entries()) {
+          if (otherId !== idStr && other.barcodes.some((bc) => barcodes.includes(bc))) {
+            const err = new Error('Duplicate master barcode');
+            err.code = 11000;
+            err.keyValue = { barcodes };
+            throw err;
+          }
+        }
+      }
+
+      const stored = {
+        _id: doc._id,
+        name: doc.name,
+        category: doc.category,
+        unit: doc.unit,
+        barcodes: [...barcodes],
+        catalogVersion: doc.catalogVersion,
+        isActive: doc.isActive,
+        createdAt: raw.createdAt || new Date(),
+        updatedAt: new Date(),
+      };
+      masterProducts.set(idStr, stored);
+      return doc;
+    };
+    return doc;
+  }
+
+  function wrapStoreProduct(raw) {
+    if (!raw) return null;
+    const doc = new StoreProduct(raw);
+    doc._id = raw._id;
+    doc.isNew = false;
+    doc.save = async function saveStore() {
+      await doc.validate();
+      const idStr = doc._id.toString();
+      const barcodes = doc.barcodes || [];
+      if (barcodes.length > 0 && doc.isDeleted === false) {
+        for (const [otherId, other] of storeProducts.entries()) {
+          if (
+            otherId !== idStr &&
+            other.isDeleted === false &&
+            String(other.storeId) === String(doc.storeId) &&
+            other.barcodes.some((bc) => barcodes.includes(bc))
+          ) {
+            const err = new Error('Duplicate store barcode');
+            err.code = 11000;
+            err.keyValue = { storeId: doc.storeId, barcodes };
+            throw err;
+          }
+        }
+      }
+
+      const stored = {
+        _id: doc._id,
+        storeId: doc.storeId,
+        masterProductId: doc.masterProductId,
+        name: doc.name,
+        category: doc.category,
+        unit: doc.unit,
+        barcodes: [...barcodes],
+        costPricePiasters: doc.costPricePiasters,
+        sellingPricePiasters: doc.sellingPricePiasters,
+        isDeleted: doc.isDeleted,
+        createdAt: raw.createdAt || new Date(),
+        updatedAt: new Date(),
+      };
+      storeProducts.set(idStr, stored);
+      return doc;
+    };
+    return doc;
+  }
+
+  mock.method(User, 'findById', (id) =>
+    createQueryChain(async () => {
+      const rec = users.get(id?.toString());
+      return rec ? [wrapUser(rec)] : [];
+    }, { single: true })
+  );
+
+  mock.method(MasterProduct, 'findOne', (filter = {}) =>
+    createQueryChain(
+      async () =>
+        Array.from(masterProducts.values())
+          .filter((rec) => matchesFilter(rec, filter))
+          .map(wrapMasterProduct),
+      { single: true }
+    )
+  );
+
+  mock.method(MasterProduct, 'findById', (id) =>
+    createQueryChain(async () => {
+      const rec = masterProducts.get(id?.toString());
+      return rec ? [wrapMasterProduct(rec)] : [];
+    }, { single: true })
+  );
+
+  mock.method(MasterProduct, 'find', (filter = {}) =>
+    createQueryChain(async () =>
+      Array.from(masterProducts.values())
+        .filter((rec) => matchesFilter(rec, filter))
+        .map(wrapMasterProduct)
+    )
+  );
+
+  mock.method(MasterProduct, 'countDocuments', async (filter = {}) =>
+    Array.from(masterProducts.values()).filter((rec) => matchesFilter(rec, filter)).length
+  );
+
+  mock.method(MasterProduct.prototype, 'save', async function saveMasterProto() {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    return wrapMasterProduct(this).save();
+  });
+
+  mock.method(StoreProduct, 'findOne', (filter = {}) =>
+    createQueryChain(
+      async () =>
+        Array.from(storeProducts.values())
+          .filter((rec) => matchesFilter(rec, filter))
+          .map(wrapStoreProduct),
+      { single: true }
+    )
+  );
+
+  mock.method(StoreProduct, 'find', (filter = {}) =>
+    createQueryChain(async () =>
+      Array.from(storeProducts.values())
+        .filter((rec) => matchesFilter(rec, filter))
+        .map(wrapStoreProduct)
+    )
+  );
+
+  mock.method(StoreProduct.prototype, 'save', async function saveStoreProto() {
+    if (!this._id) this._id = new mongoose.Types.ObjectId();
+    return wrapStoreProduct(this).save();
+  });
+
+  function seedUser({ role = 'OWNER', storeName = 'Test Store', email, phone }) {
+    const id = new mongoose.Types.ObjectId();
+    const record = {
+      _id: id,
+      googleId: `google-${id.toString()}`,
+      email: email || `${id.toString()}@store.eg`,
+      phone: phone || `010${String(users.size).padStart(8, '0')}`,
+      passwordHash: 'hashed',
+      storeName,
+      role,
+      lastSyncedCatalogVersion: 0,
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    users.set(id.toString(), record);
+    const token = jwt.sign({ sub: id.toString(), role }, env.JWT_ACCESS_SECRET);
+    return { id: id.toString(), token, record };
+  }
+
+  return { users, masterProducts, storeProducts, seedUser };
+}
+
+async function requestJson(baseUrl, method, path, { body, token } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+
+  const data = await res.json();
+  return { status: res.status, body: data };
+}
+
+describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () => {
+  let server;
+  let baseUrl;
+
+  afterEach(() => {
+    mock.restoreAll();
+  });
+
+  after(async () => {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  function startServer() {
+    if (server) return baseUrl;
+    server = app.listen(0);
+    const address = server.address();
+    baseUrl = `http://127.0.0.1:${address.port}`;
+    return baseUrl;
+  }
+
+  describe('StoreProduct model schema and partial unique index', () => {
+    it('defines compound unique partial index on { storeId: 1, barcodes: 1 }', () => {
+      const indexes = StoreProduct.schema.indexes();
+      const barcodeIndex = indexes.find(
+        ([fields]) => fields.storeId === 1 && fields.barcodes === 1
+      );
+
+      assert.ok(barcodeIndex, 'Expected compound index on { storeId: 1, barcodes: 1 }');
+      assert.equal(barcodeIndex[1].unique, true);
+      assert.deepEqual(barcodeIndex[1].partialFilterExpression, {
+        'barcodes.0': { $exists: true },
+        isDeleted: false,
+      });
+    });
+
+    it('enforces integer piasters and normalizes barcodes', async () => {
+      const storeId = new mongoose.Types.ObjectId();
+
+      const valid = new StoreProduct({
+        storeId,
+        name: '  Loose Sugar  ',
+        unit: 'كيلو',
+        barcodes: [' 123 ', '', '123', '456'],
+        costPricePiasters: 2500,
+        sellingPricePiasters: null,
+      });
+      await valid.validate();
+      assert.deepEqual(valid.barcodes, ['123', '456']);
+
+      const floatCost = new StoreProduct({
+        storeId,
+        name: 'Bad Cost',
+        costPricePiasters: 10.5,
+      });
+      await assert.rejects(
+        () => floatCost.validate(),
+        (err) => Boolean(err?.errors?.costPricePiasters)
+      );
+
+      const negativeSell = new StoreProduct({
+        storeId,
+        name: 'Bad Sell',
+        sellingPricePiasters: -1,
+      });
+      await assert.rejects(
+        () => negativeSell.validate(),
+        (err) => Boolean(err?.errors?.sellingPricePiasters)
+      );
+    });
+  });
+
+  describe('Master Catalog endpoints (/api/catalog/master)', () => {
+    it('restricts POST and PATCH to ADMIN, increments catalogVersion, and rejects 409 barcode conflicts', async () => {
+      const db = createInMemoryDatabase();
+      const admin = db.seedUser({ role: 'ADMIN', storeName: 'HQ Admin' });
+      const owner = db.seedUser({ role: 'OWNER', storeName: 'Al-Nour Mart' });
+      const url = startServer();
+
+      // OWNER cannot create master product
+      const forbiddenCreate = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: owner.token,
+        body: { name: 'Pepsi 330ml', barcodes: ['6221111'] },
+      });
+      assert.equal(forbiddenCreate.status, 403);
+
+      // ADMIN creates first master product -> catalogVersion 1
+      const create1 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: {
+          name: 'بيبسي كانز 330 مل',
+          category: 'مشروبات',
+          unit: 'علبة',
+          barcodes: [' 6221001 ', '6221001', '6221002'],
+        },
+      });
+      assert.equal(create1.status, 201);
+      assert.equal(create1.body.data.catalogVersion, 1);
+      assert.deepEqual(create1.body.data.barcodes, ['6221001', '6221002']);
+
+      // ADMIN creates second master product with conflicting barcode -> 409
+      const conflictCreate = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'Duplicate Barcode Item', barcodes: ['6221002'] },
+      });
+      assert.equal(conflictCreate.status, 409);
+
+      // ADMIN creates second non-conflicting master product -> catalogVersion 2
+      const create2 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'شاي العروسة 250 جم', category: 'بقالة', unit: 'علبة', barcodes: ['6222001'] },
+      });
+      assert.equal(create2.status, 201);
+      assert.equal(create2.body.data.catalogVersion, 2);
+
+      // OWNER cannot patch master product
+      const forbiddenPatch = await requestJson(
+        url,
+        'PATCH',
+        `/api/catalog/master/${create1.body.data._id}`,
+        {
+          token: owner.token,
+          body: { addBarcodes: ['6221003'] },
+        }
+      );
+      assert.equal(forbiddenPatch.status, 403);
+
+      // ADMIN cannot append a barcode owned by another master product -> 409
+      const conflictPatch = await requestJson(
+        url,
+        'PATCH',
+        `/api/catalog/master/${create1.body.data._id}`,
+        {
+          token: admin.token,
+          body: { addBarcodes: ['6222001'] },
+        }
+      );
+      assert.equal(conflictPatch.status, 409);
+
+      // ADMIN appends new barcode -> catalogVersion bumps to 3
+      const validPatch = await requestJson(
+        url,
+        'PATCH',
+        `/api/catalog/master/${create1.body.data._id}`,
+        {
+          token: admin.token,
+          body: { addBarcodes: ['6221003', '6221001'] },
+        }
+      );
+      assert.equal(validPatch.status, 200);
+      assert.equal(validPatch.body.data.catalogVersion, 3);
+      assert.deepEqual(validPatch.body.data.barcodes, ['6221001', '6221002', '6221003']);
+
+      // Authenticated OWNER can search/list active master products
+      const listRes = await requestJson(url, 'GET', '/api/catalog/master?search=6221003', {
+        token: owner.token,
+      });
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.body.data.items.length, 1);
+      assert.equal(listRes.body.data.items[0]._id, create1.body.data._id);
+    });
+  });
+
+  describe('Store Catalog CRUD & Multi-Barcode Uniqueness (/api/store/products)', () => {
+    it('converts EGP to integer piasters, isolates barcodes per store, supports loose products and soft delete reuse', async () => {
+      const db = createInMemoryDatabase();
+      const storeA = db.seedUser({ role: 'OWNER', storeName: 'Store A' });
+      const storeB = db.seedUser({ role: 'OWNER', storeName: 'Store B' });
+      const url = startServer();
+
+      // Create product in Store A using EGP prices
+      const createA1 = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeA.token,
+        body: {
+          name: 'جبنة بيضاء',
+          unit: 'علبة',
+          barcodes: ['888001', '888002'],
+          costPriceEgp: 10.5,
+          sellingPriceEgp: 14.25,
+        },
+      });
+      assert.equal(createA1.status, 201);
+      assert.equal(createA1.body.data.costPricePiasters, 1050);
+      assert.equal(createA1.body.data.sellingPricePiasters, 1425);
+
+      // Duplicate barcode in Store A -> 409
+      const dupInStoreA = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeA.token,
+        body: { name: 'Another Cheese', barcodes: ['888002'] },
+      });
+      assert.equal(dupInStoreA.status, 409);
+
+      // Same barcode in Store B -> 201 (cross-store uniqueness isolation)
+      const createB1 = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeB.token,
+        body: {
+          name: 'جبنة بيضاء - فرع ب',
+          barcodes: ['888002'],
+          costPricePiasters: 1100,
+        },
+      });
+      assert.equal(createB1.status, 201);
+      assert.equal(createB1.body.data.costPricePiasters, 1100);
+      assert.equal(createB1.body.data.sellingPricePiasters, null);
+
+      // Multiple loose products (barcodes: []) allowed in Store A
+      const loose1 = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeA.token,
+        body: { name: 'سكر سايب', unit: 'كيلو', barcodes: [], costPriceEgp: 30 },
+      });
+      const loose2 = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeA.token,
+        body: { name: 'أرز سايب', unit: 'كيلو', barcodes: [], costPriceEgp: 32 },
+      });
+      assert.equal(loose1.status, 201);
+      assert.equal(loose2.status, 201);
+
+      // On-the-fly barcode linking via PATCH
+      const patchA1 = await requestJson(
+        url,
+        'PATCH',
+        `/api/store/products/${createA1.body.data._id}`,
+        {
+          token: storeA.token,
+          body: { addBarcodes: ['888003'], sellingPriceEgp: 15 },
+        }
+      );
+      assert.equal(patchA1.status, 200);
+      assert.deepEqual(patchA1.body.data.barcodes, ['888001', '888002', '888003']);
+      assert.equal(patchA1.body.data.sellingPricePiasters, 1500);
+
+      // Store B cannot edit Store A's product
+      const crossStorePatch = await requestJson(
+        url,
+        'PATCH',
+        `/api/store/products/${createA1.body.data._id}`,
+        {
+          token: storeB.token,
+          body: { name: 'Hacked' },
+        }
+      );
+      assert.equal(crossStorePatch.status, 404);
+
+      // Soft delete Store A product -> releases barcode '888001'
+      const deleteA1 = await requestJson(
+        url,
+        'DELETE',
+        `/api/store/products/${createA1.body.data._id}`,
+        { token: storeA.token }
+      );
+      assert.equal(deleteA1.status, 200);
+      assert.equal(deleteA1.body.data.isDeleted, true);
+      assert.deepEqual(deleteA1.body.data.barcodes, []);
+
+      // Barcode '888001' can now be reused in Store A
+      const reuseRes = await requestJson(url, 'POST', '/api/store/products', {
+        token: storeA.token,
+        body: { name: 'منتج جديد بنفس الباركود', barcodes: ['888001'] },
+      });
+      assert.equal(reuseRes.status, 201);
+
+      // GET /api/store/products returns only active items for Store A (loose1, loose2, reuseRes)
+      const listA = await requestJson(url, 'GET', '/api/store/products', { token: storeA.token });
+      assert.equal(listA.status, 200);
+      assert.equal(listA.body.data.length, 3);
+    });
+  });
+
+  describe('Non-Destructive Sync Engine (POST /api/store/sync-master)', () => {
+    it('resolves barcode conflicts, preserves merchant prices/names, and never revives soft-deleted items', async () => {
+      const db = createInMemoryDatabase();
+      const admin = db.seedUser({ role: 'ADMIN', storeName: 'HQ Admin' });
+      const owner = db.seedUser({ role: 'OWNER', storeName: 'El-Baraka Store' });
+      const url = startServer();
+
+      // Store owner already has custom products with barcodes 'CONFLICT-ALL', 'OWNER-ONLY-CONFLICT', and 'CONFLICT-PARTIAL'
+      const custom1 = await requestJson(url, 'POST', '/api/store/products', {
+        token: owner.token,
+        body: {
+          name: 'منتج المحل الخاص 1',
+          barcodes: ['CONFLICT-ALL', 'OWNER-ONLY-CONFLICT'],
+          costPricePiasters: 500,
+          sellingPricePiasters: 700,
+        },
+      });
+      const custom2 = await requestJson(url, 'POST', '/api/store/products', {
+        token: owner.token,
+        body: {
+          name: 'منتج المحل الخاص 2',
+          barcodes: ['CONFLICT-PARTIAL'],
+          costPricePiasters: 800,
+          sellingPricePiasters: 1000,
+        },
+      });
+      assert.equal(custom1.status, 201);
+      assert.equal(custom2.status, 201);
+
+      // Admin seeds master products:
+      // M1: all barcodes conflict -> should be skipped
+      const m1 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'Master All Conflict', barcodes: ['CONFLICT-ALL'] },
+      });
+      // M2: partial conflict -> should be created with only 'M2-SAFE'
+      const m2 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'شاي ليبتون', barcodes: ['CONFLICT-PARTIAL', 'M2-SAFE'] },
+      });
+      // M3: clean barcodes -> created normally with costPricePiasters: 0
+      const m3 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'لبن جهينة 1 لتر', unit: 'لتر', barcodes: ['M3-MILK-1'] },
+      });
+      // M4: loose product (barcodes: []) -> created normally
+      const m4 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'دقيق سايب', unit: 'كيلو', barcodes: [] },
+      });
+      assert.equal(m1.status, 201);
+      assert.equal(m2.status, 201);
+      assert.equal(m3.status, 201);
+      assert.equal(m4.status, 201);
+
+      // Sync #1
+      const sync1 = await requestJson(url, 'POST', '/api/store/sync-master', {
+        token: owner.token,
+      });
+      assert.equal(sync1.status, 200);
+      assert.deepEqual(sync1.body.data.summary, {
+        addedCount: 3, // M2, M3, M4 (M1 skipped)
+        updatedBarcodesCount: 0,
+        catalogVersion: 4,
+      });
+      assert.equal(db.users.get(owner.id).lastSyncedCatalogVersion, 4);
+
+      const syncedM2 = sync1.body.data.products.find(
+        (p) => p.masterProductId === m2.body.data._id
+      );
+      const syncedM3 = sync1.body.data.products.find(
+        (p) => p.masterProductId === m3.body.data._id
+      );
+      const syncedM4 = sync1.body.data.products.find(
+        (p) => p.masterProductId === m4.body.data._id
+      );
+      assert.ok(syncedM2);
+      assert.ok(syncedM3);
+      assert.ok(syncedM4);
+      assert.deepEqual(syncedM2.barcodes, ['M2-SAFE']);
+      assert.equal(syncedM2.costPricePiasters, 0);
+      assert.equal(syncedM2.sellingPricePiasters, null);
+
+      // Merchant customizes syncedM2's name & prices
+      const customizeM2 = await requestJson(url, 'PATCH', `/api/store/products/${syncedM2._id}`, {
+        token: owner.token,
+        body: {
+          name: 'شاي ليبتون - عرض المحل',
+          costPricePiasters: 1850,
+          sellingPricePiasters: 2200,
+        },
+      });
+      assert.equal(customizeM2.status, 200);
+
+      // Merchant soft-deletes syncedM3
+      const deleteM3 = await requestJson(url, 'DELETE', `/api/store/products/${syncedM3._id}`, {
+        token: owner.token,
+      });
+      assert.equal(deleteM3.status, 200);
+
+      // Admin updates M2 (changes name + adds one store-conflicting barcode & one fresh barcode)
+      const patchM2 = await requestJson(url, 'PATCH', `/api/catalog/master/${m2.body.data._id}`, {
+        token: admin.token,
+        body: {
+          name: 'شاي ليبتون الاسم الرسمي الجديد',
+          addBarcodes: ['M2-NEW-PACK', 'OWNER-ONLY-CONFLICT'],
+        },
+      });
+      assert.equal(patchM2.status, 200);
+      assert.equal(patchM2.body.data.catalogVersion, 5);
+
+      // Admin also updates M3 (which store soft-deleted) bumping version to 6
+      const patchM3 = await requestJson(url, 'PATCH', `/api/catalog/master/${m3.body.data._id}`, {
+        token: admin.token,
+        body: { addBarcodes: ['M3-MILK-2'] },
+      });
+      assert.equal(patchM3.status, 200);
+      assert.equal(patchM3.body.data.catalogVersion, 6);
+
+      // Sync #2
+      const sync2 = await requestJson(url, 'POST', '/api/store/sync-master', {
+        token: owner.token,
+      });
+      assert.equal(sync2.status, 200);
+      assert.deepEqual(sync2.body.data.summary, {
+        addedCount: 0,
+        updatedBarcodesCount: 1, // Only M2-NEW-PACK appended; CONFLICT-ALL ignored; deleted M3 skipped
+        catalogVersion: 6,
+      });
+      assert.equal(db.users.get(owner.id).lastSyncedCatalogVersion, 6);
+
+      // Verify M2 kept merchant's custom name & prices, and appended only 'M2-NEW-PACK'
+      const updatedM2 = sync2.body.data.products.find(
+        (p) => p.masterProductId === m2.body.data._id
+      );
+      assert.equal(updatedM2.name, 'شاي ليبتون - عرض المحل');
+      assert.equal(updatedM2.costPricePiasters, 1850);
+      assert.equal(updatedM2.sellingPricePiasters, 2200);
+      assert.deepEqual(updatedM2.barcodes, ['M2-SAFE', 'M2-NEW-PACK']);
+
+      // Verify soft-deleted M3 did NOT reappear
+      const revivedM3 = sync2.body.data.products.find(
+        (p) => p.masterProductId === m3.body.data._id
+      );
+      assert.equal(revivedM3, undefined);
+    });
+  });
+});

@@ -1,0 +1,539 @@
+{
+	"info": {
+		"_postman_id": "b1f3a2c0-4e5d-4f6a-8b9c-0d1e2f3a4b5c",
+		"name": "Inventory App Backend",
+		"description": "Complete API collection for the Inventory App Backend (Node.js + Express + MongoDB). Covers Health, Auth, Master Catalog, Store Catalog & Sync, Inventory Sessions, and Admin Reviews & Broadcast.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"auth": {
+		"type": "bearer",
+		"bearer": [
+			{
+				"key": "token",
+				"value": "{{accessToken}}",
+				"type": "string"
+			}
+		]
+	},
+	"variable": [
+		{ "key": "baseUrl", "value": "http://localhost:5000", "type": "string" },
+		{ "key": "accessToken", "value": "", "type": "string" },
+		{ "key": "refreshToken", "value": "", "type": "string" },
+		{ "key": "sessionUuid", "value": "{{$guid}}", "type": "string" },
+		{ "key": "masterProductId", "value": "", "type": "string" },
+		{ "key": "storeProductId", "value": "", "type": "string" },
+		{ "key": "sessionId", "value": "", "type": "string" },
+		{ "key": "reviewId", "value": "", "type": "string" }
+	],
+	"item": [
+		{
+			"name": "Health",
+			"item": [
+				{
+					"name": "Health Check",
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "GET",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/health", "host": ["{{baseUrl}}"], "path": ["api", "health"] }
+					}
+				}
+			]
+		},
+		{
+			"name": "Auth",
+			"item": [
+				{
+					"name": "Google Signup",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data.tokens) {",
+									"        pm.collectionVariables.set('accessToken', json.data.tokens.accessToken);",
+									"        pm.collectionVariables.set('refreshToken', json.data.tokens.refreshToken);",
+									"        console.log('Saved accessToken and refreshToken from Google Signup');",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"idToken\": \"DEV_MOCK:google-uid-001:store-owner@example.com\",\n  \"storeName\": \"سوبر ماركت الأمل\",\n  \"phone\": \"01012345678\",\n  \"password\": \"password123\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/google/signup", "host": ["{{baseUrl}}"], "path": ["api", "auth", "google", "signup"] }
+					}
+				},
+				{
+					"name": "Google Login",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data.tokens) {",
+									"        pm.collectionVariables.set('accessToken', json.data.tokens.accessToken);",
+									"        pm.collectionVariables.set('refreshToken', json.data.tokens.refreshToken);",
+									"        console.log('Saved accessToken and refreshToken from Google Login');",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"idToken\": \"DEV_MOCK:google-uid-001:store-owner@example.com\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/google/login", "host": ["{{baseUrl}}"], "path": ["api", "auth", "google", "login"] }
+					}
+				},
+				{
+					"name": "Phone Login",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data.tokens) {",
+									"        pm.collectionVariables.set('accessToken', json.data.tokens.accessToken);",
+									"        pm.collectionVariables.set('refreshToken', json.data.tokens.refreshToken);",
+									"        console.log('Saved accessToken and refreshToken from Phone Login');",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"phone\": \"01012345678\",\n  \"password\": \"password123\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/login", "host": ["{{baseUrl}}"], "path": ["api", "auth", "login"] }
+					}
+				},
+				{
+					"name": "Refresh Tokens",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data) {",
+									"        pm.collectionVariables.set('accessToken', json.data.accessToken);",
+									"        pm.collectionVariables.set('refreshToken', json.data.refreshToken);",
+									"        console.log('Saved accessToken and refreshToken from Refresh');",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/refresh", "host": ["{{baseUrl}}"], "path": ["api", "auth", "refresh"] }
+					}
+				},
+				{
+					"name": "Reset Password",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data.tokens) {",
+									"        pm.collectionVariables.set('accessToken', json.data.tokens.accessToken);",
+									"        pm.collectionVariables.set('refreshToken', json.data.tokens.refreshToken);",
+									"        console.log('Saved accessToken and refreshToken from Reset Password');",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"auth": { "type": "noauth" },
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"idToken\": \"DEV_MOCK:google-uid-001:store-owner@example.com\",\n  \"newPassword\": \"newPassword456\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/reset-password", "host": ["{{baseUrl}}"], "path": ["api", "auth", "reset-password"] }
+					}
+				},
+				{
+					"name": "Get Me",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/auth/me", "host": ["{{baseUrl}}"], "path": ["api", "auth", "me"] }
+					}
+				},
+				{
+					"name": "Logout",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/auth/logout", "host": ["{{baseUrl}}"], "path": ["api", "auth", "logout"] }
+					}
+				}
+			]
+		},
+		{
+			"name": "Master Catalog",
+			"item": [
+				{
+					"name": "List Master Products",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/api/catalog/master?page=1&limit=50",
+							"host": ["{{baseUrl}}"],
+							"path": ["api", "catalog", "master"],
+							"query": [
+								{ "key": "page", "value": "1" },
+								{ "key": "limit", "value": "50" },
+								{ "key": "search", "value": "جهينة", "disabled": true },
+								{ "key": "category", "value": "ألبان", "disabled": true }
+							]
+						}
+					}
+				},
+				{
+					"name": "Create Master Product",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data._id) {",
+									"        pm.collectionVariables.set('masterProductId', json.data._id);",
+									"        console.log('Saved masterProductId: ' + json.data._id);",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"نسكافيه جولد 100 جم\",\n  \"category\": \"مشروبات\",\n  \"unit\": \"علبة\",\n  \"barcodes\": [\"7613036271103\"]\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/catalog/master", "host": ["{{baseUrl}}"], "path": ["api", "catalog", "master"] },
+						"description": "Admin-only: Create a new master product."
+					}
+				},
+				{
+					"name": "Update Master Product",
+					"request": {
+						"method": "PATCH",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"نسكافيه جولد 100 جم (محدث)\",\n  \"addBarcodes\": [\"7613036271110\"]\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/catalog/master/{{masterProductId}}", "host": ["{{baseUrl}}"], "path": ["api", "catalog", "master", "{{masterProductId}}"] },
+						"description": "Admin-only: Update master product metadata or append barcodes."
+					}
+				}
+			]
+		},
+		{
+			"name": "Store Catalog & Sync",
+			"item": [
+				{
+					"name": "Sync Master Catalog",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/store/sync-master", "host": ["{{baseUrl}}"], "path": ["api", "store", "sync-master"] },
+						"description": "Pull latest master catalog updates into this store's local catalog."
+					}
+				},
+				{
+					"name": "List Store Products",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/api/store/products",
+							"host": ["{{baseUrl}}"],
+							"path": ["api", "store", "products"],
+							"query": [
+								{ "key": "search", "value": "جبنة", "disabled": true },
+								{ "key": "category", "value": "ألبان", "disabled": true }
+							]
+						}
+					}
+				},
+				{
+					"name": "Create Store Product (Piasters)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 201) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data._id) {",
+									"        pm.collectionVariables.set('storeProductId', json.data._id);",
+									"        console.log('Saved storeProductId: ' + json.data._id);",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"كاتشب هاينز 500 مل\",\n  \"category\": \"صلصات\",\n  \"unit\": \"قطعة\",\n  \"barcodes\": [\"8715700110615\"],\n  \"costPricePiasters\": 4500,\n  \"sellingPricePiasters\": 5500\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/store/products", "host": ["{{baseUrl}}"], "path": ["api", "store", "products"] },
+						"description": "Create a custom store product with prices in integer piasters."
+					}
+				},
+				{
+					"name": "Create Store Product (EGP)",
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"مياه دساني 600 مل\",\n  \"category\": \"مشروبات\",\n  \"unit\": \"قطعة\",\n  \"barcodes\": [\"5449000018564\"],\n  \"costPriceEgp\": 3.50,\n  \"sellingPriceEgp\": 5.00\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/store/products", "host": ["{{baseUrl}}"], "path": ["api", "store", "products"] },
+						"description": "Create a custom store product with prices in EGP (auto-converted to piasters)."
+					}
+				},
+				{
+					"name": "Update Store Product",
+					"request": {
+						"method": "PATCH",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"costPricePiasters\": 4800,\n  \"sellingPricePiasters\": 5800,\n  \"addBarcodes\": [\"8715700110622\"]\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/store/products/{{storeProductId}}", "host": ["{{baseUrl}}"], "path": ["api", "store", "products", "{{storeProductId}}"] }
+					}
+				},
+				{
+					"name": "Delete Store Product",
+					"request": {
+						"method": "DELETE",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/store/products/{{storeProductId}}", "host": ["{{baseUrl}}"], "path": ["api", "store", "products", "{{storeProductId}}"] },
+						"description": "Soft-delete a store product and free its barcodes for reuse."
+					}
+				}
+			]
+		},
+		{
+			"name": "Inventory Sessions",
+			"item": [
+				{
+					"name": "Finalize Session (One-Shot)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 201 || pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data._id) {",
+									"        pm.collectionVariables.set('sessionId', json.data._id);",
+									"        console.log('Saved sessionId: ' + json.data._id);",
+									"    }",
+									"}"
+								]
+							}
+						},
+						{
+							"listen": "prerequest",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (!pm.collectionVariables.get('sessionUuid') || pm.collectionVariables.get('sessionUuid') === '{{$guid}}') {",
+									"    pm.collectionVariables.set('sessionUuid', pm.variables.replaceIn('{{$guid}}'));",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"sessionUuid\": \"{{sessionUuid}}\",\n  \"name\": \"جرد شهر نوفمبر 2026\",\n  \"startedAt\": \"2026-11-26T10:00:00.000Z\",\n  \"items\": [\n    {\n      \"storeProductId\": \"{{storeProductId}}\",\n      \"name\": \"كاتشب هاينز 500 مل\",\n      \"category\": \"صلصات\",\n      \"unit\": \"قطعة\",\n      \"barcodes\": [\"8715700110615\"],\n      \"quantity\": 12,\n      \"costPricePiasters\": 4500,\n      \"sellingPricePiasters\": 5500\n    },\n    {\n      \"storeProductId\": \"{{storeProductId}}\",\n      \"name\": \"أرز مصري سايب\",\n      \"category\": \"بقالة\",\n      \"unit\": \"كيلو\",\n      \"barcodes\": [],\n      \"quantity\": 0.250,\n      \"costPricePiasters\": 3500,\n      \"sellingPricePiasters\": 4200\n    }\n  ],\n  \"catalogUpdates\": {\n    \"priceUpdates\": [\n      {\n        \"storeProductId\": \"{{storeProductId}}\",\n        \"costPricePiasters\": 4600,\n        \"sellingPricePiasters\": 5600\n      }\n    ],\n    \"newProducts\": [\n      {\n        \"tempId\": \"tmp-new-01\",\n        \"name\": \"منتج جديد أثناء الجرد\",\n        \"category\": \"بقالة\",\n        \"unit\": \"قطعة\",\n        \"barcodes\": [\"6221001000099\"],\n        \"costPricePiasters\": 2000,\n        \"sellingPricePiasters\": 2800\n      }\n    ],\n    \"linkedBarcodes\": []\n  }\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/sessions/finalize", "host": ["{{baseUrl}}"], "path": ["api", "sessions", "finalize"] },
+						"description": "Atomically finalize an inventory session. Idempotent on sessionUuid — replaying returns 200 OK without re-applying catalog updates."
+					}
+				},
+				{
+					"name": "List Sessions",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/api/sessions?page=1&limit=20",
+							"host": ["{{baseUrl}}"],
+							"path": ["api", "sessions"],
+							"query": [
+								{ "key": "page", "value": "1" },
+								{ "key": "limit", "value": "20" }
+							]
+						},
+						"description": "Paginated list of completed sessions (without the heavy items array)."
+					}
+				},
+				{
+					"name": "Get Session by ID",
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/sessions/{{sessionId}}", "host": ["{{baseUrl}}"], "path": ["api", "sessions", "{{sessionId}}"] },
+						"description": "Full frozen snapshot including all items for one session."
+					}
+				}
+			]
+		},
+		{
+			"name": "Admin Reviews & Broadcast",
+			"item": [
+				{
+					"name": "List Pending Reviews",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    if (json.data && json.data.items && json.data.items.length > 0) {",
+									"        pm.collectionVariables.set('reviewId', json.data.items[0]._id);",
+									"        console.log('Saved reviewId: ' + json.data.items[0]._id);",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{baseUrl}}/api/admin/pending-reviews?page=1&limit=50",
+							"host": ["{{baseUrl}}"],
+							"path": ["api", "admin", "pending-reviews"],
+							"query": [
+								{ "key": "page", "value": "1" },
+								{ "key": "limit", "value": "50" }
+							]
+						},
+						"description": "Admin-only: List PENDING barcode reviews sorted by submissionCount DESC, createdAt ASC."
+					}
+				},
+				{
+					"name": "Approve Review (New Master)",
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"name\": \"منتج معتمد جديد\",\n  \"category\": \"بقالة\",\n  \"unit\": \"قطعة\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/approve", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "approve"] },
+						"description": "Admin-only: Approve a pending review by creating a new MasterProduct with the review's barcode."
+					}
+				},
+				{
+					"name": "Approve Review (Attach to Existing)",
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"targetMasterProductId\": \"{{masterProductId}}\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/approve", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "approve"] },
+						"description": "Admin-only: Approve a pending review by attaching its barcode to an existing MasterProduct and bumping catalogVersion."
+					}
+				},
+				{
+					"name": "Reject Review",
+					"request": {
+						"method": "POST",
+						"header": [],
+						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/reject", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "reject"] },
+						"description": "Admin-only: Reject a pending barcode review."
+					}
+				},
+				{
+					"name": "Broadcast Catalog Update",
+					"request": {
+						"method": "POST",
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"title\": \"تحديث الكتالوج\",\n  \"body\": \"تمت إضافة منتجات جديدة للكتالوج الرئيسي. قم بتحديث تطبيقك للحصول على أحدث المنتجات.\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/admin/broadcast-update", "host": ["{{baseUrl}}"], "path": ["api", "admin", "broadcast-update"] },
+						"description": "Admin-only: Send FCM notification to 'catalog_updates' topic. Returns simulated response when Firebase credentials are not configured."
+					}
+				}
+			]
+		}
+	]
+}

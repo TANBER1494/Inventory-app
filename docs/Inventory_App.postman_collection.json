@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "b1f3a2c0-4e5d-4f6a-8b9c-0d1e2f3a4b5c",
 		"name": "Inventory App Backend",
-		"description": "Complete API collection for the Inventory App Backend (Node.js + Express + MongoDB). Covers Health, Auth, Master Catalog, Store Catalog & Sync, Inventory Sessions, and Admin Reviews & Broadcast.",
+		"description": "Complete API collection for the Inventory App Backend (Node.js + Express + MongoDB). Covers Health, Auth (multi-device RefreshSession + single-device logout), Master Catalog, Store Catalog & Sync, Inventory Sessions (slim items[] with DB-authoritative pricing & signed profit/loss), and Admin Reviews & Broadcast.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"auth": {
@@ -31,11 +31,39 @@
 			"item": [
 				{
 					"name": "Health Check",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('Health endpoint returns 200 (connected) or 503 (disconnected)', function () {",
+									"    pm.expect([200, 503]).to.include(pm.response.code);",
+									"});",
+									"pm.test('X-Request-Id header is present', function () {",
+									"    pm.response.to.have.header('X-Request-Id');",
+									"});",
+									"const json = pm.response.json();",
+									"pm.test('Response includes database status', function () {",
+									"    pm.expect(json.data).to.have.property('database');",
+									"    if (pm.response.code === 200) {",
+									"        pm.expect(json.success).to.eql(true);",
+									"        pm.expect(json.data.database).to.eql('connected');",
+									"    } else {",
+									"        pm.expect(json.success).to.eql(false);",
+									"        pm.expect(json.data.database).to.eql('disconnected');",
+									"    }",
+									"});"
+								]
+							}
+						}
+					],
 					"request": {
 						"auth": { "type": "noauth" },
 						"method": "GET",
 						"header": [],
-						"url": { "raw": "{{baseUrl}}/api/health", "host": ["{{baseUrl}}"], "path": ["api", "health"] }
+						"url": { "raw": "{{baseUrl}}/api/health", "host": ["{{baseUrl}}"], "path": ["api", "health"] },
+						"description": "Returns 200 when MongoDB is connected (status: 'ok', database: 'connected') or 503 when disconnected (status: 'degraded', database: 'disconnected')."
 					}
 				}
 			]
@@ -164,7 +192,8 @@
 							"mode": "raw",
 							"raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
 						},
-						"url": { "raw": "{{baseUrl}}/api/auth/refresh", "host": ["{{baseUrl}}"], "path": ["api", "auth", "refresh"] }
+						"url": { "raw": "{{baseUrl}}/api/auth/refresh", "host": ["{{baseUrl}}"], "path": ["api", "auth", "refresh"] },
+						"description": "Rotates this device's RefreshSession by jti. Token reuse revokes only the compromised token family without logging out the user's other active devices."
 					}
 				},
 				{
@@ -195,7 +224,8 @@
 							"mode": "raw",
 							"raw": "{\n  \"idToken\": \"DEV_MOCK:google-uid-001:store-owner@example.com\",\n  \"newPassword\": \"newPassword456\"\n}"
 						},
-						"url": { "raw": "{{baseUrl}}/api/auth/reset-password", "host": ["{{baseUrl}}"], "path": ["api", "auth", "reset-password"] }
+						"url": { "raw": "{{baseUrl}}/api/auth/reset-password", "host": ["{{baseUrl}}"], "path": ["api", "auth", "reset-password"] },
+						"description": "Resets password after live Google ID token verification, revokes all previous active RefreshSessions, and opens a fresh session."
 					}
 				},
 				{
@@ -207,11 +237,31 @@
 					}
 				},
 				{
-					"name": "Logout",
+					"name": "Logout (Single Device or All Devices)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    pm.collectionVariables.set('accessToken', '');",
+									"    pm.collectionVariables.set('refreshToken', '');",
+									"    console.log('Cleared accessToken and refreshToken after Logout');",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
-						"header": [],
-						"url": { "raw": "{{baseUrl}}/api/auth/logout", "host": ["{{baseUrl}}"], "path": ["api", "auth", "logout"] }
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+						},
+						"url": { "raw": "{{baseUrl}}/api/auth/logout", "host": ["{{baseUrl}}"], "path": ["api", "auth", "logout"] },
+						"description": "Pass optional { \"refreshToken\" } to revoke only this device's RefreshSession. Omit the body (or send {}) to revoke all active RefreshSessions across all devices."
 					}
 				}
 			]
@@ -264,7 +314,7 @@
 							"raw": "{\n  \"name\": \"نسكافيه جولد 100 جم\",\n  \"category\": \"مشروبات\",\n  \"unit\": \"علبة\",\n  \"barcodes\": [\"7613036271103\"]\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/catalog/master", "host": ["{{baseUrl}}"], "path": ["api", "catalog", "master"] },
-						"description": "Admin-only: Create a new master product."
+						"description": "Admin-only: Create a new master product with an atomically allocated catalogVersion."
 					}
 				},
 				{
@@ -277,7 +327,7 @@
 							"raw": "{\n  \"name\": \"نسكافيه جولد 100 جم (محدث)\",\n  \"addBarcodes\": [\"7613036271110\"]\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/catalog/master/{{masterProductId}}", "host": ["{{baseUrl}}"], "path": ["api", "catalog", "master", "{{masterProductId}}"] },
-						"description": "Admin-only: Update master product metadata or append barcodes."
+						"description": "Admin-only: Update master product metadata, toggle isActive, or append barcodes (bumping catalogVersion via atomic Counter)."
 					}
 				}
 			]
@@ -287,27 +337,69 @@
 			"item": [
 				{
 					"name": "Sync Master Catalog",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    pm.test('Sync summary contains expected fields', function () {",
+									"        pm.expect(json.data).to.have.property('products');",
+									"        pm.expect(json.data.summary).to.have.keys(['addedCount', 'updatedBarcodesCount', 'catalogVersion', 'deactivatedMasterProductIds']);",
+									"    });",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [],
 						"url": { "raw": "{{baseUrl}}/api/store/sync-master", "host": ["{{baseUrl}}"], "path": ["api", "store", "sync-master"] },
-						"description": "Pull latest master catalog updates into this store's local catalog."
+						"description": "Pull latest master catalog updates into this store's local catalog. Returns { products, summary: { addedCount, updatedBarcodesCount, catalogVersion, deactivatedMasterProductIds } }."
 					}
 				},
 				{
 					"name": "List Store Products",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    pm.test('Store products response is paginated', function () {",
+									"        pm.expect(json.data).to.have.property('items');",
+									"        pm.expect(json.data).to.have.property('pagination');",
+									"        pm.expect(json.data.pagination).to.have.keys(['page', 'limit', 'total', 'totalPages']);",
+									"    });",
+									"    if (!pm.collectionVariables.get('storeProductId') && json.data.items.length > 0) {",
+									"        pm.collectionVariables.set('storeProductId', json.data.items[0]._id);",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "GET",
 						"header": [],
 						"url": {
-							"raw": "{{baseUrl}}/api/store/products",
+							"raw": "{{baseUrl}}/api/store/products?page=1&limit=100",
 							"host": ["{{baseUrl}}"],
 							"path": ["api", "store", "products"],
 							"query": [
+								{ "key": "page", "value": "1" },
+								{ "key": "limit", "value": "100" },
 								{ "key": "search", "value": "جبنة", "disabled": true },
-								{ "key": "category", "value": "ألبان", "disabled": true }
+								{ "key": "category", "value": "ألبان", "disabled": true },
+								{ "key": "updatedAfter", "value": "2026-11-01T00:00:00.000Z", "disabled": true }
 							]
-						}
+						},
+						"description": "Paginated list of active store products (default page=1, limit=100, max limit=500) with optional search, category, and incremental updatedAfter ISO 8601 datetime filter."
 					}
 				},
 				{
@@ -350,7 +442,7 @@
 							"raw": "{\n  \"name\": \"مياه دساني 600 مل\",\n  \"category\": \"مشروبات\",\n  \"unit\": \"قطعة\",\n  \"barcodes\": [\"5449000018564\"],\n  \"costPriceEgp\": 3.50,\n  \"sellingPriceEgp\": 5.00\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/store/products", "host": ["{{baseUrl}}"], "path": ["api", "store", "products"] },
-						"description": "Create a custom store product with prices in EGP (auto-converted to piasters)."
+						"description": "Create a custom store product with prices in EGP (auto-converted to integer piasters using exact decimal parsing)."
 					}
 				},
 				{
@@ -393,6 +485,10 @@
 									"        pm.collectionVariables.set('sessionId', json.data._id);",
 									"        console.log('Saved sessionId: ' + json.data._id);",
 									"    }",
+									"    pm.test('Session totals are computed server-side as integer piasters', function () {",
+									"        pm.expect(Number.isInteger(json.data.totalCostPiasters)).to.eql(true);",
+									"        pm.expect(json.data.totalExpectedProfitPiasters === null || Number.isInteger(json.data.totalExpectedProfitPiasters)).to.eql(true);",
+									"    });",
 									"}"
 								]
 							}
@@ -414,10 +510,10 @@
 						"header": [{ "key": "Content-Type", "value": "application/json" }],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"sessionUuid\": \"{{sessionUuid}}\",\n  \"name\": \"جرد شهر نوفمبر 2026\",\n  \"startedAt\": \"2026-11-26T10:00:00.000Z\",\n  \"items\": [\n    {\n      \"storeProductId\": \"{{storeProductId}}\",\n      \"name\": \"كاتشب هاينز 500 مل\",\n      \"category\": \"صلصات\",\n      \"unit\": \"قطعة\",\n      \"barcodes\": [\"8715700110615\"],\n      \"quantity\": 12,\n      \"costPricePiasters\": 4500,\n      \"sellingPricePiasters\": 5500\n    },\n    {\n      \"storeProductId\": \"{{storeProductId}}\",\n      \"name\": \"أرز مصري سايب\",\n      \"category\": \"بقالة\",\n      \"unit\": \"كيلو\",\n      \"barcodes\": [],\n      \"quantity\": 0.250,\n      \"costPricePiasters\": 3500,\n      \"sellingPricePiasters\": 4200\n    }\n  ],\n  \"catalogUpdates\": {\n    \"priceUpdates\": [\n      {\n        \"storeProductId\": \"{{storeProductId}}\",\n        \"costPricePiasters\": 4600,\n        \"sellingPricePiasters\": 5600\n      }\n    ],\n    \"newProducts\": [\n      {\n        \"tempId\": \"tmp-new-01\",\n        \"name\": \"منتج جديد أثناء الجرد\",\n        \"category\": \"بقالة\",\n        \"unit\": \"قطعة\",\n        \"barcodes\": [\"6221001000099\"],\n        \"costPricePiasters\": 2000,\n        \"sellingPricePiasters\": 2800\n      }\n    ],\n    \"linkedBarcodes\": []\n  }\n}"
+							"raw": "{\n  \"sessionUuid\": \"{{sessionUuid}}\",\n  \"name\": \"جرد شهر نوفمبر 2026\",\n  \"startedAt\": \"2026-11-26T10:00:00.000Z\",\n  \"items\": [\n    {\n      \"storeProductId\": \"{{storeProductId}}\",\n      \"quantity\": 12\n    },\n    {\n      \"tempId\": \"tmp-new-01\",\n      \"quantity\": 0.250\n    }\n  ],\n  \"catalogUpdates\": {\n    \"priceUpdates\": [\n      {\n        \"storeProductId\": \"{{storeProductId}}\",\n        \"costPricePiasters\": 4600,\n        \"sellingPricePiasters\": 5600\n      }\n    ],\n    \"newProducts\": [\n      {\n        \"tempId\": \"tmp-new-01\",\n        \"name\": \"منتج جديد أثناء الجرد\",\n        \"category\": \"بقالة\",\n        \"unit\": \"كيلو\",\n        \"barcodes\": [\"6221001000099\"],\n        \"costPricePiasters\": 2000,\n        \"sellingPricePiasters\": 2800\n      }\n    ],\n    \"linkedBarcodes\": []\n  }\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/sessions/finalize", "host": ["{{baseUrl}}"], "path": ["api", "sessions", "finalize"] },
-						"description": "Atomically finalize an inventory session. Idempotent on sessionUuid — replaying returns 200 OK without re-applying catalog updates."
+						"description": "Atomically finalize an inventory session. items[] accepts only { storeProductId | tempId, quantity }; all item metadata and prices are snapshotted authoritatively from the database (after applying catalogUpdates). totalExpectedProfitPiasters is signed (negative on loss, null if no item has a selling price). Idempotent on sessionUuid."
 					}
 				},
 				{
@@ -487,6 +583,27 @@
 				},
 				{
 					"name": "Approve Review (New Master)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    pm.test('Review approval records audit fields', function () {",
+									"        pm.expect(json.data.review.status).to.eql('APPROVED');",
+									"        pm.expect(json.data.review.reviewedBy).to.be.ok;",
+									"        pm.expect(json.data.review.reviewedAt).to.be.ok;",
+									"    });",
+									"    if (json.data.masterProduct && json.data.masterProduct._id) {",
+									"        pm.collectionVariables.set('masterProductId', json.data.masterProduct._id);",
+									"    }",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [{ "key": "Content-Type", "value": "application/json" }],
@@ -495,11 +612,29 @@
 							"raw": "{\n  \"name\": \"منتج معتمد جديد\",\n  \"category\": \"بقالة\",\n  \"unit\": \"قطعة\"\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/approve", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "approve"] },
-						"description": "Admin-only: Approve a pending review by creating a new MasterProduct with the review's barcode."
+						"description": "Admin-only: Atomically create a new MasterProduct, increment catalogVersion Counter, and mark PendingReview APPROVED with reviewedBy/reviewedAt."
 					}
 				},
 				{
 					"name": "Approve Review (Attach to Existing)",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    pm.test('Review approval records audit fields', function () {",
+									"        pm.expect(json.data.review.status).to.eql('APPROVED');",
+									"        pm.expect(json.data.review.reviewedBy).to.be.ok;",
+									"        pm.expect(json.data.review.reviewedAt).to.be.ok;",
+									"    });",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [{ "key": "Content-Type", "value": "application/json" }],
@@ -508,16 +643,38 @@
 							"raw": "{\n  \"targetMasterProductId\": \"{{masterProductId}}\"\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/approve", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "approve"] },
-						"description": "Admin-only: Approve a pending review by attaching its barcode to an existing MasterProduct and bumping catalogVersion."
+						"description": "Admin-only: Atomically attach the review's barcode to an existing MasterProduct, bump catalogVersion, and record audit fields."
 					}
 				},
 				{
 					"name": "Reject Review",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"if (pm.response.code === 200) {",
+									"    const json = pm.response.json();",
+									"    pm.test('Review rejection records audit fields', function () {",
+									"        pm.expect(json.data.status).to.eql('REJECTED');",
+									"        pm.expect(json.data.reviewedBy).to.be.ok;",
+									"        pm.expect(json.data.reviewedAt).to.be.ok;",
+									"    });",
+									"}"
+								]
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
-						"header": [],
+						"header": [{ "key": "Content-Type", "value": "application/json" }],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"reason\": \"Invalid or non-retail barcode\"\n}"
+						},
 						"url": { "raw": "{{baseUrl}}/api/admin/pending-reviews/{{reviewId}}/reject", "host": ["{{baseUrl}}"], "path": ["api", "admin", "pending-reviews", "{{reviewId}}", "reject"] },
-						"description": "Admin-only: Reject a pending barcode review."
+						"description": "Admin-only: Reject a pending barcode review. The JSON body { \"reason\" } (1-300 chars) is optional; clients may also POST with an empty body. Records reviewedBy, reviewedAt, and rejectionReason."
 					}
 				},
 				{
@@ -530,7 +687,7 @@
 							"raw": "{\n  \"title\": \"تحديث الكتالوج\",\n  \"body\": \"تمت إضافة منتجات جديدة للكتالوج الرئيسي. قم بتحديث تطبيقك للحصول على أحدث المنتجات.\"\n}"
 						},
 						"url": { "raw": "{{baseUrl}}/api/admin/broadcast-update", "host": ["{{baseUrl}}"], "path": ["api", "admin", "broadcast-update"] },
-						"description": "Admin-only: Send FCM notification to 'catalog_updates' topic. Returns simulated response when Firebase credentials are not configured."
+						"description": "Admin-only: Send FCM notification to 'catalog_updates' topic. Returns simulated response when Firebase credentials are not configured in non-production environments."
 					}
 				}
 			]

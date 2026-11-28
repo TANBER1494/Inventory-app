@@ -22,7 +22,7 @@ export function isFirebaseConfigured() {
  * @returns {import('firebase-admin/messaging').Messaging | null}
  */
 export function getFirebaseMessaging() {
-  if (!isFirebaseConfigured()) {
+  if (!firebaseConfig.isFirebaseConfigured()) {
     return null;
   }
 
@@ -45,7 +45,9 @@ export function getFirebaseMessaging() {
   return messagingInstance;
 }
 
-export default {
+export const firebaseConfig = {
   isFirebaseConfigured,
   getFirebaseMessaging,
 };
+
+export default firebaseConfig;

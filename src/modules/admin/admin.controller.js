@@ -12,7 +12,7 @@ export const listPendingReviews = asyncHandler(async (req, res) => {
 });
 
 export const approvePendingReview = asyncHandler(async (req, res) => {
-  const result = await adminService.approvePendingReview(req.params.id, req.body);
+  const result = await adminService.approvePendingReview(req.params.id, req.body, req.user._id);
 
   res.status(200).json({
     success: true,
@@ -22,7 +22,7 @@ export const approvePendingReview = asyncHandler(async (req, res) => {
 });
 
 export const rejectPendingReview = asyncHandler(async (req, res) => {
-  const review = await adminService.rejectPendingReview(req.params.id);
+  const review = await adminService.rejectPendingReview(req.params.id, req.user._id, req.body);
 
   res.status(200).json({
     success: true,

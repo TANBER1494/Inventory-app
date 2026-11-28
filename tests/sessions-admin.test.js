@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, describe, it, mock } from 'node:test';
 import { getMessaging } from 'firebase-admin/messaging';
-import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 
 process.env.NODE_ENV = 'test';
-process.env.JWT_ACCESS_SECRET = 'test_access_secret_1234567890';
+process.env.JWT_ACCESS_SECRET = 'test_access_secret_1234567890_padded_32+';
 process.env.JWT_ACCESS_EXPIRES_IN = '15m';
-process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_1234567890';
+process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_1234567890_padded_32+';
 process.env.JWT_REFRESH_EXPIRES_IN = '90d';
 process.env.MONGODB_URI = 'mongodb://localhost:27017/inventory_app_test';
 process.env.GOOGLE_CLIENT_ID = 'test-google-client-id';
@@ -15,7 +14,10 @@ process.env.ADMIN_EMAIL = 'admin@inventory.eg';
 
 const { default: app } = await import('../src/app.js');
 const { env } = await import('../src/config/env.js');
+const { default: firebaseConfig } = await import('../src/config/firebase.js');
+const { signAccessToken: signTestAccessToken } = await import('../src/shared/utils/jwt.js');
 const { User } = await import('../src/modules/auth/user.model.js');
+const { Counter } = await import('../src/modules/catalog/counter.model.js');
 const { MasterProduct } = await import('../src/modules/catalog/masterProduct.model.js');
 const { StoreProduct } = await import('../src/modules/store/storeProduct.model.js');
 const { InventorySession } = await import('../src/modules/sessions/inventorySession.model.js');
@@ -233,20 +235,47 @@ function createQueryChain(recordsProvider, { single = false, toPlain = (d) => d 
  */
 function createInMemoryDatabase() {
   let users = new Map();
+  let counters = new Map();
   let masterProducts = new Map();
   let storeProducts = new Map();
   let inventorySessions = new Map();
   let pendingReviews = new Map();
 
+  // Never depend on real Firebase credentials in .env during unit tests.
+  mock.method(firebaseConfig, 'isFirebaseConfigured', () => false);
+  mock.method(firebaseConfig, 'getFirebaseMessaging', () => null);
+
   let simulateNextPendingReviewDuplicateError = false;
+  let persistentPendingReviewDuplicateError = false;
+  let simulateNextPendingReviewSaveError = false;
   let simulateNextSessionRaceError = null;
+  let transactionAttempts = 0;
+
+  function cloneValue(val) {
+    if (val === null || typeof val !== 'object') return val;
+    if (val instanceof mongoose.Types.ObjectId) return new mongoose.Types.ObjectId(val.toString());
+    if (val instanceof Date) return new Date(val.getTime());
+    if (Array.isArray(val)) return val.map(cloneValue);
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = cloneValue(v);
+    }
+    return out;
+  }
 
   function cloneMap(map) {
     const copy = new Map();
     for (const [k, v] of map.entries()) {
-      copy.set(k, structuredClone(v));
+      copy.set(k, cloneValue(v));
     }
     return copy;
+  }
+
+  function restoreMap(target, snapshot) {
+    target.clear();
+    for (const [k, v] of snapshot.entries()) {
+      target.set(k, v);
+    }
   }
 
   function wrapUser(raw) {
@@ -398,6 +427,10 @@ function createInMemoryDatabase() {
     doc.isNew = false;
     doc.save = async function saveReview() {
       await doc.validate();
+      if (simulateNextPendingReviewSaveError) {
+        simulateNextPendingReviewSaveError = false;
+        throw new Error('Simulated PendingReview save failure');
+      }
       const idStr = doc._id.toString();
       if (doc.status === 'PENDING') {
         for (const [otherId, other] of pendingReviews.entries()) {
@@ -419,6 +452,9 @@ function createInMemoryDatabase() {
         submissionCount: doc.submissionCount,
         status: doc.status,
         resolvedMasterProductId: doc.resolvedMasterProductId,
+        reviewedBy: doc.reviewedBy ?? null,
+        reviewedAt: doc.reviewedAt ?? null,
+        rejectionReason: doc.rejectionReason ?? null,
         createdAt: raw.createdAt || new Date(),
         updatedAt: new Date(),
       });
@@ -429,10 +465,12 @@ function createInMemoryDatabase() {
 
   mock.method(mongoose, 'startSession', async () => {
     let snapshots = null;
+    transactionAttempts += 1;
     return {
       async withTransaction(fn) {
         snapshots = {
           users: cloneMap(users),
+          counters: cloneMap(counters),
           masterProducts: cloneMap(masterProducts),
           storeProducts: cloneMap(storeProducts),
           inventorySessions: cloneMap(inventorySessions),
@@ -441,11 +479,13 @@ function createInMemoryDatabase() {
         try {
           await fn();
         } catch (err) {
-          users = snapshots.users;
-          masterProducts = snapshots.masterProducts;
-          storeProducts = snapshots.storeProducts;
-          inventorySessions = snapshots.inventorySessions;
-          pendingReviews = snapshots.pendingReviews;
+          // Restore in place so references exposed to tests stay valid after rollback.
+          restoreMap(users, snapshots.users);
+          restoreMap(counters, snapshots.counters);
+          restoreMap(masterProducts, snapshots.masterProducts);
+          restoreMap(storeProducts, snapshots.storeProducts);
+          restoreMap(inventorySessions, snapshots.inventorySessions);
+          restoreMap(pendingReviews, snapshots.pendingReviews);
           if (err?._externalWinningSession) {
             const winning = err._externalWinningSession;
             inventorySessions.set(winning._id.toString(), winning);
@@ -464,6 +504,41 @@ function createInMemoryDatabase() {
       return rec ? [wrapUser(rec)] : [];
     }, { single: true })
   );
+
+  // Counter mocks
+  mock.method(Counter, 'findById', (id) =>
+    createQueryChain(async () => {
+      const rec = counters.get(String(id));
+      return rec ? [{ ...rec }] : [];
+    }, { single: true })
+  );
+
+  mock.method(Counter, 'findOneAndUpdate', async (filter = {}, update = {}, options = {}) => {
+    const id = String(filter._id);
+    let rec = counters.get(id);
+
+    if (!rec) {
+      if (!options.upsert) {
+        return null;
+      }
+      rec = {
+        _id: id,
+        seq: update?.$setOnInsert?.seq ?? 0,
+      };
+      if (update?.$inc?.seq) {
+        rec.seq += update.$inc.seq;
+      }
+      counters.set(id, rec);
+      return { ...rec };
+    }
+
+    if (update?.$inc?.seq) {
+      rec.seq += update.$inc.seq;
+      counters.set(id, rec);
+    }
+
+    return { ...rec };
+  });
 
   // MasterProduct mocks
   mock.method(MasterProduct, 'find', (filter = {}) =>
@@ -586,7 +661,7 @@ function createInMemoryDatabase() {
     return [...pendingReviews.values()].filter((rec) => matchesFilter(rec, filter)).length;
   });
   mock.method(PendingReview, 'findOneAndUpdate', async (filter, update, options = {}) => {
-    if (simulateNextPendingReviewDuplicateError) {
+    if (simulateNextPendingReviewDuplicateError || persistentPendingReviewDuplicateError) {
       simulateNextPendingReviewDuplicateError = false;
       const err = new Error('E11000 duplicate key error on PendingReview barcode');
       err.code = 11000;
@@ -682,6 +757,16 @@ function createInMemoryDatabase() {
     triggerNextPendingReviewDuplicateError() {
       simulateNextPendingReviewDuplicateError = true;
     },
+    setPersistentPendingReviewDuplicateError(enabled) {
+      persistentPendingReviewDuplicateError = enabled;
+    },
+    triggerNextPendingReviewSaveError() {
+      simulateNextPendingReviewSaveError = true;
+    },
+    get transactionAttempts() {
+      return transactionAttempts;
+    },
+    counters,
     triggerNextSessionRaceError(winningSession) {
       simulateNextSessionRaceError = winningSession;
     },
@@ -689,9 +774,7 @@ function createInMemoryDatabase() {
 }
 
 function signAccessToken(user) {
-  return jwt.sign({ sub: user._id.toString(), role: user.role }, env.JWT_ACCESS_SECRET, {
-    expiresIn: '15m',
-  });
+  return signTestAccessToken({ sub: user._id.toString(), role: user.role });
 }
 
 async function startTestServer() {
@@ -750,10 +833,10 @@ describe('Sessions & Admin Modules', () => {
 
     const token = signAccessToken(store);
 
-    // 1. Verify large payload > 1MB (1,200+ items) succeeds without 413 Payload Too Large
-    const bulkExtraItems = Array.from({ length: 1200 }, (_, idx) => ({
+    // 1. Verify large payload > 1MB (4,500 items, names capped at 120 chars) succeeds without 413 Payload Too Large
+    const bulkExtraItems = Array.from({ length: 4500 }, (_, idx) => ({
       storeProductId: existingStoreProd._id.toString(),
-      name: `صنف جرد رقم ${idx} - ${'أ'.repeat(400)}`,
+      name: `صنف جرد رقم ${idx} - ${'أ'.repeat(90)}`,
       category: 'ألبان',
       unit: 'قطعة',
       barcodes: ['622100000001'],
@@ -1047,8 +1130,10 @@ describe('Sessions & Admin Modules', () => {
     assert.equal(resA2.status, 201);
     assert.equal([...db.pendingReviews.values()][0].submissionCount, 1);
 
-    // Simulate concurrent 11000 on PendingReview upsert when Store B submits the same barcode
+    // Simulate concurrent 11000 on PendingReview upsert when Store B submits the same barcode.
+    // The whole transaction must be rolled back and retried (not just the upsert).
     db.triggerNextPendingReviewDuplicateError();
+    const attemptsBeforeB = db.transactionAttempts;
 
     const resB = await fetch(`${server.baseUrl}/api/sessions/finalize`, {
       method: 'POST',
@@ -1081,7 +1166,12 @@ describe('Sessions & Admin Modules', () => {
       }),
     });
     assert.equal(resB.status, 201);
-
+    assert.equal(db.transactionAttempts - attemptsBeforeB, 2, 'Expected one whole-transaction retry');
+    const storeBProducts = [...db.storeProducts.values()].filter(
+      (p) => String(p.storeId) === String(storeB._id)
+    );
+    assert.equal(storeBProducts.length, 1, 'Rolled-back attempt must not leave duplicate products');
+    assert.equal([...db.inventorySessions.values()].filter((s) => s.sessionUuid === 's-b-1').length, 1);
     assert.equal(db.pendingReviews.size, 1);
     const [review] = [...db.pendingReviews.values()];
     assert.equal(review.barcode, sharedBarcode);
@@ -1137,7 +1227,7 @@ describe('Sessions & Admin Modules', () => {
 
     const store1 = db.seedUser({ role: 'STORE' });
     const store2 = db.seedUser({ role: 'STORE' });
-    const prod = db.seedStoreProduct({ storeId: store1._id });
+    const prod = db.seedStoreProduct({ storeId: store1._id, costPricePiasters: 500 });
 
     const token1 = signAccessToken(store1);
     const token2 = signAccessToken(store2);
@@ -1276,6 +1366,13 @@ describe('Sessions & Admin Modules', () => {
     const approveNewBody = await approveNewRes.json();
     assert.equal(approveNewRes.status, 200);
     assert.equal(approveNewBody.data.review.status, 'APPROVED');
+    assert.equal(approveNewBody.data.review.reviewedBy, adminUser._id.toString());
+    assert.ok(approveNewBody.data.review.reviewedAt);
+    assert.equal(approveNewBody.data.review.rejectionReason, null);
+    assert.equal(
+      approveNewBody.data.review.resolvedMasterProductId,
+      approveNewBody.data.masterProduct._id
+    );
     assert.equal(approveNewBody.data.masterProduct.catalogVersion, 4);
     assert.deepEqual(approveNewBody.data.masterProduct.barcodes, ['622111111111']);
 
@@ -1303,19 +1400,33 @@ describe('Sessions & Admin Modules', () => {
       '622222222222',
     ]);
 
-    // Reject review3
+    // Reject review3 with an audit reason
     const rejectRes = await fetch(
       `${server.baseUrl}/api/admin/pending-reviews/${review3Id.toString()}/reject`,
       {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ reason: '  باركود غير صالح  ' }),
       }
     );
     const rejectBody = await rejectRes.json();
     assert.equal(rejectRes.status, 200);
     assert.equal(rejectBody.data.status, 'REJECTED');
+    assert.equal(rejectBody.data.reviewedBy, adminUser._id.toString());
+    assert.ok(rejectBody.data.reviewedAt);
+    assert.equal(rejectBody.data.rejectionReason, 'باركود غير صالح');
+    const storedRejected = db.pendingReviews.get(review3Id.toString());
+    assert.equal(storedRejected.rejectionReason, 'باركود غير صالح');
+    assert.equal(String(storedRejected.reviewedBy), adminUser._id.toString());
 
-    // Simulated FCM broadcast when Firebase credentials are not configured
+    // Re-rejecting an already resolved review is a 409
+    const reRejectRes = await fetch(
+      `${server.baseUrl}/api/admin/pending-reviews/${review3Id.toString()}/reject`,
+      { method: 'POST', headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    assert.equal(reRejectRes.status, 409);
+
+    // Simulated FCM broadcast when Firebase credentials are not configured (stubbed)
     const simBroadcastRes = await fetch(`${server.baseUrl}/api/admin/broadcast-update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
@@ -1330,8 +1441,337 @@ describe('Sessions & Admin Modules', () => {
     assert.equal(simBroadcastBody.data.topic, 'catalog_updates');
     assert.equal(simBroadcastBody.data.catalogVersion, 5);
 
+    // Stubbed live FCM broadcast path (without touching real Firebase credentials)
+    const sentMessages = [];
+    mock.method(firebaseConfig, 'isFirebaseConfigured', () => true);
+    mock.method(firebaseConfig, 'getFirebaseMessaging', () => ({
+      send: async (msg) => {
+        sentMessages.push(msg);
+        return 'projects/test/messages/stub-123';
+      },
+    }));
+
+    const liveBroadcastRes = await fetch(`${server.baseUrl}/api/admin/broadcast-update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        title: 'تحديث مباشر',
+        body: 'تمت إضافة أصناف جديدة',
+      }),
+    });
+    const liveBroadcastBody = await liveBroadcastRes.json();
+    assert.equal(liveBroadcastRes.status, 200);
+    assert.equal(liveBroadcastBody.data.simulated, false);
+    assert.equal(liveBroadcastBody.data.messageId, 'projects/test/messages/stub-123');
+    assert.equal(liveBroadcastBody.data.catalogVersion, 5);
+    assert.equal(sentMessages.length, 1);
+
     // Verify modular Firebase messaging integration is available
     assert.equal(typeof getMessaging, 'function');
+
+    await server.close();
+    server = null;
+  });
+  it('snapshots items strictly from DB prices (B3), records signed loss (H6), and enforces store ownership (M1)', async () => {
+    db = createInMemoryDatabase();
+    server = await startTestServer();
+
+    const store = db.seedUser({ role: 'STORE' });
+    const otherStore = db.seedUser({ role: 'STORE' });
+    const token = signAccessToken(store);
+
+    const lossProd = db.seedStoreProduct({
+      storeId: store._id,
+      name: 'أرز مصري 1 كيلو',
+      category: 'بقالة',
+      unit: 'كيلو',
+      barcodes: ['622700000001'],
+      costPricePiasters: 1000,
+      sellingPricePiasters: 1200,
+    });
+    const foreignProd = db.seedStoreProduct({
+      storeId: otherStore._id,
+      name: 'منتج متجر آخر',
+      costPricePiasters: 1,
+    });
+    const deletedProd = db.seedStoreProduct({
+      storeId: store._id,
+      name: 'منتج محذوف',
+      isDeleted: true,
+    });
+
+    const post = (body) =>
+      fetch(`${server.baseUrl}/api/sessions/finalize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+
+    // Client-submitted names/prices are tampered and must be ignored; DB values win.
+    // The offline priceUpdate (sell 800 < cost 1000) is applied first inside the transaction.
+    const okRes = await post({
+      sessionUuid: 'db-pricing-uuid',
+      name: 'جرد التسعير',
+      startedAt: '2026-11-27T09:00:00.000Z',
+      items: [
+        {
+          storeProductId: lossProd._id.toString(),
+          name: 'اسم مزور',
+          unit: 'قطعة',
+          quantity: 2.5,
+          costPricePiasters: 1,
+          sellingPricePiasters: 999999,
+        },
+        {
+          tempId: 'tmp-new',
+          name: 'اسم مزور 2',
+          quantity: 2,
+          costPricePiasters: 1,
+          sellingPricePiasters: 1,
+        },
+      ],
+      catalogUpdates: {
+        priceUpdates: [{ storeProductId: lossProd._id.toString(), sellingPricePiasters: 800 }],
+        newProducts: [
+          {
+            tempId: 'tmp-new',
+            name: 'عصير مانجو',
+            category: 'مشروبات',
+            unit: 'علبة',
+            barcodes: ['622700000002'],
+            costPricePiasters: 300,
+            sellingPricePiasters: 450,
+          },
+        ],
+      },
+    });
+    const okBody = await okRes.json();
+    assert.equal(okRes.status, 201, JSON.stringify(okBody));
+
+    const [lossItem, newItem] = okBody.data.items;
+    assert.equal(lossItem.name, 'أرز مصري 1 كيلو');
+    assert.equal(lossItem.category, 'بقالة');
+    assert.equal(lossItem.unit, 'كيلو');
+    assert.deepEqual(lossItem.barcodes, ['622700000001']);
+    assert.equal(lossItem.costPricePiasters, 1000);
+    assert.equal(lossItem.sellingPricePiasters, 800);
+    assert.equal(lossItem.lineTotalCostPiasters, 2500); // 2.5 * 1000
+
+    assert.equal(newItem.name, 'عصير مانجو');
+    assert.equal(newItem.costPricePiasters, 300);
+    assert.equal(newItem.sellingPricePiasters, 450);
+    assert.equal(newItem.lineTotalCostPiasters, 600); // 2 * 300
+    assert.ok(mongoose.isValidObjectId(newItem.storeProductId));
+
+    assert.equal(okBody.data.totalCostPiasters, 3100);
+    // 2.5 * (800 - 1000) = -500 ; 2 * (450 - 300) = 300 => signed total -200 (not clamped to 0)
+    assert.equal(okBody.data.totalExpectedProfitPiasters, -200);
+    assert.equal(db.inventorySessions.size, 1);
+
+    // M1: product owned by another store -> 404, and the transaction (incl. priceUpdates) rolls back
+    const foreignRes = await post({
+      sessionUuid: 'foreign-uuid',
+      name: 'جرد مرفوض',
+      startedAt: '2026-11-27T10:00:00.000Z',
+      items: [
+        { storeProductId: lossProd._id.toString(), quantity: 1 },
+        { storeProductId: foreignProd._id.toString(), quantity: 1 },
+      ],
+      catalogUpdates: {
+        priceUpdates: [{ storeProductId: lossProd._id.toString(), costPricePiasters: 7777 }],
+      },
+    });
+    assert.equal(foreignRes.status, 404);
+    assert.equal(db.storeProducts.get(lossProd._id.toString()).costPricePiasters, 1000);
+    assert.equal(db.inventorySessions.size, 1);
+
+    // M1: soft-deleted product -> 404
+    const deletedRes = await post({
+      sessionUuid: 'deleted-uuid',
+      name: 'جرد محذوف',
+      startedAt: '2026-11-27T10:00:00.000Z',
+      items: [{ storeProductId: deletedProd._id.toString(), quantity: 1 }],
+    });
+    assert.equal(deletedRes.status, 404);
+
+    // Unresolvable tempId -> 400
+    const unresolvedRes = await post({
+      sessionUuid: 'unresolved-uuid',
+      name: 'جرد',
+      startedAt: '2026-11-27T10:00:00.000Z',
+      items: [{ tempId: 'missing-temp', quantity: 1 }],
+    });
+    assert.equal(unresolvedRes.status, 400);
+
+    // M7: client-supplied storeProductId / _id on newProducts are rejected
+    for (const forbiddenField of ['storeProductId', '_id']) {
+      const clientIdRes = await post({
+        sessionUuid: `client-id-${forbiddenField}`,
+        name: 'جرد',
+        startedAt: '2026-11-27T10:00:00.000Z',
+        items: [{ tempId: 'tmp-x', quantity: 1 }],
+        catalogUpdates: {
+          newProducts: [
+            {
+              tempId: 'tmp-x',
+              [forbiddenField]: new mongoose.Types.ObjectId().toString(),
+              name: 'منتج',
+            },
+          ],
+        },
+      });
+      const clientIdBody = await clientIdRes.json();
+      assert.equal(clientIdRes.status, 400);
+      assert.ok(
+        clientIdBody.errors.some((e) => e.field.endsWith(forbiddenField)),
+        JSON.stringify(clientIdBody)
+      );
+    }
+
+    // Duplicate tempIds in newProducts -> 400
+    const dupTempRes = await post({
+      sessionUuid: 'dup-temp-uuid',
+      name: 'جرد',
+      startedAt: '2026-11-27T10:00:00.000Z',
+      items: [{ tempId: 'dup', quantity: 1 }],
+      catalogUpdates: {
+        newProducts: [
+          { tempId: 'dup', name: 'أ' },
+          { tempId: 'dup', name: 'ب' },
+        ],
+      },
+    });
+    assert.equal(dupTempRes.status, 400);
+
+    assert.equal(db.inventorySessions.size, 1);
+
+    await server.close();
+    server = null;
+  });
+
+  it('retries the whole finalize transaction at most 3 times on persistent 11000 and leaves no partial writes', async () => {
+    db = createInMemoryDatabase();
+    server = await startTestServer();
+
+    const store = db.seedUser({ role: 'STORE' });
+    const token = signAccessToken(store);
+    const productsBefore = db.storeProducts.size;
+
+    db.setPersistentPendingReviewDuplicateError(true);
+    const attemptsBefore = db.transactionAttempts;
+
+    const res = await fetch(`${server.baseUrl}/api/sessions/finalize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        sessionUuid: 'persistent-dup-uuid',
+        name: 'جرد متعارض',
+        startedAt: '2026-11-27T11:00:00.000Z',
+        items: [{ tempId: 'p1', quantity: 1 }],
+        catalogUpdates: {
+          newProducts: [{ tempId: 'p1', name: 'منتج جديد', barcodes: ['622800000001'] }],
+        },
+      }),
+    });
+
+    db.setPersistentPendingReviewDuplicateError(false);
+
+    assert.equal(res.status, 409);
+    assert.equal(db.transactionAttempts - attemptsBefore, 3);
+    assert.equal(db.storeProducts.size, productsBefore);
+    assert.equal(db.inventorySessions.size, 0);
+    assert.equal(db.pendingReviews.size, 0);
+
+    await server.close();
+    server = null;
+  });
+
+  it('approves pending reviews atomically (H1) and records reject audit trail with optional reason (L2)', async () => {
+    db = createInMemoryDatabase();
+    server = await startTestServer();
+
+    const adminUser = db.seedUser({ role: 'ADMIN', email: 'admin@inventory.eg' });
+    const adminToken = signAccessToken(adminUser);
+    db.seedMasterProduct({ name: 'منتج قديم', barcodes: ['622900000000'], catalogVersion: 10 });
+
+    const reviewId = new mongoose.Types.ObjectId();
+    const rejectId = new mongoose.Types.ObjectId();
+    const longReasonId = new mongoose.Types.ObjectId();
+    for (const [id, barcode] of [
+      [reviewId, '622900000001'],
+      [rejectId, '622900000002'],
+      [longReasonId, '622900000003'],
+    ]) {
+      db.pendingReviews.set(id.toString(), {
+        _id: id,
+        barcode,
+        suggestedNames: ['اسم مقترح'],
+        unit: 'قطعة',
+        category: 'عام',
+        submittedByStores: [new mongoose.Types.ObjectId()],
+        submissionCount: 1,
+        status: 'PENDING',
+        resolvedMasterProductId: null,
+        createdAt: new Date(),
+      });
+    }
+
+    const approve = () =>
+      fetch(`${server.baseUrl}/api/admin/pending-reviews/${reviewId.toString()}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ name: 'منتج معتمد' }),
+      });
+
+    // Failure while marking the review APPROVED must roll back the MasterProduct + version bump.
+    const masterCountBefore = db.masterProducts.size;
+    db.triggerNextPendingReviewSaveError();
+    const failedRes = await approve();
+    assert.equal(failedRes.status, 500);
+    assert.equal(db.masterProducts.size, masterCountBefore);
+    const stillPending = db.pendingReviews.get(reviewId.toString());
+    assert.equal(stillPending.status, 'PENDING');
+    assert.equal(stillPending.reviewedBy ?? null, null);
+    assert.equal(db.counters.size, 0, 'catalogVersion counter bump must roll back');
+
+    const okRes = await approve();
+    const okBody = await okRes.json();
+    assert.equal(okRes.status, 200, JSON.stringify(okBody));
+    assert.equal(okBody.data.masterProduct.catalogVersion, 11);
+    assert.equal(db.masterProducts.size, masterCountBefore + 1);
+    const approved = db.pendingReviews.get(reviewId.toString());
+    assert.equal(approved.status, 'APPROVED');
+    assert.equal(String(approved.reviewedBy), adminUser._id.toString());
+    assert.ok(approved.reviewedAt instanceof Date);
+    assert.equal(String(approved.resolvedMasterProductId), okBody.data.masterProduct._id);
+
+    // Approving again is a 409
+    const againRes = await approve();
+    assert.equal(againRes.status, 409);
+
+    // Reject with no body at all -> reason recorded as null
+    const rejectRes = await fetch(
+      `${server.baseUrl}/api/admin/pending-reviews/${rejectId.toString()}/reject`,
+      { method: 'POST', headers: { Authorization: `Bearer ${adminToken}` } }
+    );
+    const rejectBody = await rejectRes.json();
+    assert.equal(rejectRes.status, 200);
+    assert.equal(rejectBody.data.status, 'REJECTED');
+    assert.equal(rejectBody.data.reviewedBy, adminUser._id.toString());
+    assert.ok(rejectBody.data.reviewedAt);
+    assert.equal(rejectBody.data.rejectionReason, null);
+
+    // Reason longer than 300 chars -> 400 and review untouched
+    const longRes = await fetch(
+      `${server.baseUrl}/api/admin/pending-reviews/${longReasonId.toString()}/reject`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ reason: 'x'.repeat(301) }),
+      }
+    );
+    assert.equal(longRes.status, 400);
+    assert.equal(db.pendingReviews.get(longReasonId.toString()).status, 'PENDING');
 
     await server.close();
     server = null;

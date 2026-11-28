@@ -1,6 +1,7 @@
 import { ApiError } from '../../shared/utils/ApiError.js';
 import { escapeRegex, normalizeBarcodes } from '../../shared/utils/product.js';
 import { User } from '../auth/user.model.js';
+import { getCurrentCatalogVersion } from '../catalog/catalog.service.js';
 import { MasterProduct } from '../catalog/masterProduct.model.js';
 import { StoreProduct } from './storeProduct.model.js';
 
@@ -50,13 +51,16 @@ export async function syncMasterCatalog(userId) {
 
   const lastSyncedVersion = user.lastSyncedCatalogVersion || 0;
 
-  const [masterProducts, latestMaster, storeProducts] = await Promise.all([
+  const [changedMasterProducts, currentCatalogVersion, storeProducts] = await Promise.all([
     MasterProduct.find({
-      isActive: true,
       catalogVersion: { $gt: lastSyncedVersion },
-    }).sort({ catalogVersion: 1, _id: 1 }),
-    MasterProduct.findOne().sort({ catalogVersion: -1 }).select('catalogVersion').lean(),
-    StoreProduct.find({ storeId: userId }),
+    })
+      .sort({ catalogVersion: 1, _id: 1 })
+      .lean(),
+    getCurrentCatalogVersion(),
+    StoreProduct.find({ storeId: user._id })
+      .select('_id masterProductId barcodes isDeleted')
+      .lean(),
   ]);
 
   const existingBarcodeSet = new Set();
@@ -79,16 +83,25 @@ export async function syncMasterCatalog(userId) {
     }
   }
 
-  let addedCount = 0;
-  let updatedBarcodesCount = 0;
+  const bulkOps = [];
+  const opMeta = [];
+  const deactivatedMasterProductIds = [];
+  let plannedAddedCount = 0;
+  let plannedUpdatedBarcodesCount = 0;
   let maxFetchedVersion = lastSyncedVersion;
 
-  for (const masterProduct of masterProducts) {
+  for (const masterProduct of changedMasterProducts) {
     if (masterProduct.catalogVersion > maxFetchedVersion) {
       maxFetchedVersion = masterProduct.catalogVersion;
     }
 
     const masterIdStr = masterProduct._id.toString();
+
+    if (masterProduct.isActive === false) {
+      deactivatedMasterProductIds.push(masterIdStr);
+      continue;
+    }
+
     const masterBarcodes = normalizeBarcodes(masterProduct.barcodes);
     const linkedStoreProduct = storeByMasterId.get(masterIdStr);
 
@@ -99,13 +112,18 @@ export async function syncMasterCatalog(userId) {
 
       const newBarcodes = masterBarcodes.filter((barcode) => !existingBarcodeSet.has(barcode));
       if (newBarcodes.length > 0) {
-        linkedStoreProduct.barcodes = [...(linkedStoreProduct.barcodes || []), ...newBarcodes];
-        await linkedStoreProduct.save();
+        bulkOps.push({
+          updateOne: {
+            filter: { _id: linkedStoreProduct._id, storeId: user._id, isDeleted: false },
+            update: { $addToSet: { barcodes: { $each: newBarcodes } } },
+          },
+        });
+        opMeta.push({ type: 'update', barcodeCount: newBarcodes.length });
 
         for (const barcode of newBarcodes) {
           existingBarcodeSet.add(barcode);
         }
-        updatedBarcodesCount += newBarcodes.length;
+        plannedUpdatedBarcodesCount += newBarcodes.length;
       }
       continue;
     }
@@ -118,31 +136,74 @@ export async function syncMasterCatalog(userId) {
       continue;
     }
 
-    const created = new StoreProduct({
-      storeId: userId,
-      masterProductId: masterProduct._id,
-      name: masterProduct.name,
-      category: masterProduct.category,
-      unit: masterProduct.unit,
-      barcodes: nonConflictingBarcodes,
-      costPricePiasters: 0,
-      sellingPricePiasters: null,
-      isDeleted: false,
+    const now = new Date();
+    bulkOps.push({
+      insertOne: {
+        document: {
+          storeId: user._id,
+          masterProductId: masterProduct._id,
+          name: masterProduct.name,
+          category: masterProduct.category,
+          unit: masterProduct.unit,
+          barcodes: nonConflictingBarcodes,
+          costPricePiasters: 0,
+          sellingPricePiasters: null,
+          isDeleted: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
     });
-
-    await created.save();
+    opMeta.push({ type: 'insert' });
 
     for (const barcode of nonConflictingBarcodes) {
       existingBarcodeSet.add(barcode);
     }
-    storeByMasterId.set(masterIdStr, created);
-    addedCount += 1;
+    storeByMasterId.set(masterIdStr, {
+      masterProductId: masterProduct._id,
+      barcodes: nonConflictingBarcodes,
+      isDeleted: false,
+    });
+    plannedAddedCount += 1;
+  }
+
+  let addedCount = plannedAddedCount;
+  let updatedBarcodesCount = plannedUpdatedBarcodesCount;
+
+  if (bulkOps.length > 0) {
+    try {
+      await StoreProduct.bulkWrite(bulkOps, { ordered: false });
+    } catch (err) {
+      const writeErrors = Array.isArray(err?.writeErrors) ? err.writeErrors : null;
+      const allDuplicateKey = writeErrors
+        ? writeErrors.length > 0 && writeErrors.every((we) => we?.code === 11000)
+        : err?.code === 11000;
+
+      if (!allDuplicateKey) {
+        throw err;
+      }
+
+      if (writeErrors) {
+        for (const we of writeErrors) {
+          const meta = opMeta[we.index];
+          if (!meta) continue;
+          if (meta.type === 'insert') {
+            addedCount = Math.max(0, addedCount - 1);
+          } else if (meta.type === 'update') {
+            updatedBarcodesCount = Math.max(0, updatedBarcodesCount - meta.barcodeCount);
+          }
+        }
+      } else {
+        addedCount = 0;
+        updatedBarcodesCount = 0;
+      }
+    }
   }
 
   const latestCatalogVersion = Math.max(
     lastSyncedVersion,
     maxFetchedVersion,
-    latestMaster?.catalogVersion ?? 0
+    currentCatalogVersion
   );
 
   if (latestCatalogVersion !== user.lastSyncedCatalogVersion) {
@@ -150,7 +211,7 @@ export async function syncMasterCatalog(userId) {
     await user.save();
   }
 
-  const products = await StoreProduct.find({ storeId: userId, isDeleted: false }).sort({
+  const products = await StoreProduct.find({ storeId: user._id, isDeleted: false }).sort({
     name: 1,
     _id: 1,
   });
@@ -161,17 +222,21 @@ export async function syncMasterCatalog(userId) {
       addedCount,
       updatedBarcodesCount,
       catalogVersion: latestCatalogVersion,
+      deactivatedMasterProductIds,
     },
   };
 }
 
 /**
- * Fetches all active products in the authenticated user's store catalog.
+ * Fetches active products in the authenticated user's store catalog with pagination
+ * and optional incremental updatedAfter filtering.
  *
  * @param {string} userId
- * @param {{ search?: string, category?: string }} query
+ * @param {{ search?: string, category?: string, page?: number, limit?: number, updatedAfter?: Date }} query
  */
 export async function listStoreProducts(userId, query = {}) {
+  const page = query.page ?? 1;
+  const limit = query.limit ?? 100;
   const filter = {
     storeId: userId,
     isDeleted: false,
@@ -186,7 +251,27 @@ export async function listStoreProducts(userId, query = {}) {
     filter.$or = [{ name: regex }, { category: regex }, { barcodes: query.search }];
   }
 
-  return StoreProduct.find(filter).sort({ name: 1, _id: 1 });
+  if (query.updatedAfter) {
+    filter.updatedAt = { $gt: query.updatedAfter };
+  }
+
+  const [items, total] = await Promise.all([
+    StoreProduct.find(filter)
+      .sort({ name: 1, _id: 1 })
+      .skip((page - 1) * limit)
+      .limit(limit),
+    StoreProduct.countDocuments(filter),
+  ]);
+
+  return {
+    items,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit) || 1,
+    },
+  };
 }
 
 /**

@@ -11,10 +11,10 @@ export const syncMasterCatalog = asyncHandler(async (req, res) => {
 });
 
 export const listStoreProducts = asyncHandler(async (req, res) => {
-  const products = await storeService.listStoreProducts(req.user.id, req.query);
+  const result = await storeService.listStoreProducts(req.user.id, req.query);
   res.status(200).json({
     success: true,
-    data: products,
+    data: result,
     message: 'Store products fetched successfully',
   });
 });

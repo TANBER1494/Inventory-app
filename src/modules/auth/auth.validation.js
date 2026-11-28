@@ -30,7 +30,7 @@ export function normalizeEgyptianPhone(value) {
 const egyptianPhoneSchema = z.preprocess(
   normalizeEgyptianPhone,
   z
-    .string({ required_error: 'Phone number is required' })
+    .string({ error: 'Phone number is required' })
     .regex(
       EGYPTIAN_MOBILE_REGEX,
       'Phone number must be a valid Egyptian mobile number (e.g., 01012345678)'
@@ -38,21 +38,24 @@ const egyptianPhoneSchema = z.preprocess(
 );
 
 const idTokenSchema = z
-  .string({ required_error: 'Google ID token is required' })
+  .string({ error: 'Google ID token is required' })
   .trim()
-  .min(1, 'Google ID token is required');
+  .min(1, 'Google ID token is required')
+  .max(4096, 'Google ID token is too long');
 
 export const googleSignupSchema = {
   body: z.object({
     idToken: idTokenSchema,
     storeName: z
-      .string({ required_error: 'Store name is required' })
+      .string({ error: 'Store name is required' })
       .trim()
-      .min(2, 'Store name must be at least 2 characters'),
+      .min(2, 'Store name must be at least 2 characters')
+      .max(120, 'Store name must be at most 120 characters'),
     phone: egyptianPhoneSchema,
     password: z
-      .string({ required_error: 'Password is required' })
-      .min(6, 'Password must be at least 6 characters'),
+      .string({ error: 'Password is required' })
+      .min(6, 'Password must be at least 6 characters')
+      .max(128, 'Password must be at most 128 characters'),
   }),
 };
 
@@ -66,17 +69,19 @@ export const phoneLoginSchema = {
   body: z.object({
     phone: egyptianPhoneSchema,
     password: z
-      .string({ required_error: 'Password is required' })
-      .min(1, 'Password is required'),
+      .string({ error: 'Password is required' })
+      .min(1, 'Password is required')
+      .max(128, 'Password must be at most 128 characters'),
   }),
 };
 
 export const refreshSchema = {
   body: z.object({
     refreshToken: z
-      .string({ required_error: 'Refresh token is required' })
+      .string({ error: 'Refresh token is required' })
       .trim()
-      .min(1, 'Refresh token is required'),
+      .min(1, 'Refresh token is required')
+      .max(2048, 'Refresh token is too long'),
   }),
 };
 
@@ -84,7 +89,22 @@ export const resetPasswordSchema = {
   body: z.object({
     idToken: idTokenSchema,
     newPassword: z
-      .string({ required_error: 'New password is required' })
-      .min(6, 'New password must be at least 6 characters'),
+      .string({ error: 'New password is required' })
+      .min(6, 'New password must be at least 6 characters')
+      .max(128, 'New password must be at most 128 characters'),
   }),
+};
+
+export const logoutSchema = {
+  body: z
+    .object({
+      refreshToken: z
+        .string()
+        .trim()
+        .min(1, 'Refresh token cannot be empty')
+        .max(2048, 'Refresh token is too long')
+        .optional(),
+    })
+    .optional()
+    .default({}),
 };

@@ -9,6 +9,7 @@
  *
  * Idempotent: skips products whose barcodes already exist in MasterProduct,
  * and skips loose products (barcodes: []) whose name already exists.
+ * Allocates catalogVersion numbers in a single atomic batch without N+1 queries.
  */
 
 import { readFile } from 'node:fs/promises';
@@ -17,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { connectDB, disconnectDB } from '../config/db.js';
 import { PRODUCT_UNITS, normalizeBarcodes } from '../shared/utils/product.js';
-import { getNextCatalogVersion } from '../modules/catalog/catalog.service.js';
+import { reserveCatalogVersions } from '../modules/catalog/catalog.service.js';
 import { MasterProduct } from '../modules/catalog/masterProduct.model.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,12 +39,106 @@ const catalogEntrySchema = z.object({
     .transform((items) => normalizeBarcodes(items)),
 });
 
+/**
+ * Inserts non-conflicting validated catalog entries in bulk, reserving a single
+ * atomic block of catalogVersion numbers to avoid N+1 database queries.
+ *
+ * @param {Array<{ name: string, category: string, unit: string, barcodes: string[] }>} validated
+ * @returns {Promise<{ inserted: number, skipped: number }>}
+ */
+export async function seedValidatedEntries(validated) {
+  const allBarcodes = [];
+  const looseNames = new Set();
+
+  for (const entry of validated) {
+    if (entry.barcodes.length > 0) {
+      allBarcodes.push(...entry.barcodes);
+    } else {
+      looseNames.add(entry.name);
+    }
+  }
+
+  const orConditions = [];
+  if (allBarcodes.length > 0) {
+    orConditions.push({ barcodes: { $in: allBarcodes } });
+  }
+  if (looseNames.size > 0) {
+    orConditions.push({
+      'barcodes.0': { $exists: false },
+      name: { $in: Array.from(looseNames) },
+    });
+  }
+
+  const existingProducts =
+    orConditions.length > 0
+      ? await MasterProduct.find({ $or: orConditions }).select('name barcodes').lean()
+      : [];
+
+  const existingBarcodeToName = new Map();
+  const existingLooseNames = new Set();
+
+  for (const existing of existingProducts) {
+    const barcodes = existing.barcodes || [];
+    if (barcodes.length > 0) {
+      for (const barcode of barcodes) {
+        existingBarcodeToName.set(barcode, existing.name);
+      }
+    } else {
+      existingLooseNames.add(existing.name);
+    }
+  }
+
+  const toInsert = [];
+  let skipped = 0;
+
+  for (const entry of validated) {
+    if (entry.barcodes.length > 0) {
+      const conflictingBarcode = entry.barcodes.find((bc) => existingBarcodeToName.has(bc));
+      if (conflictingBarcode) {
+        console.log(
+          `  ⊘ Skipped "${entry.name}" — barcode already exists on "${existingBarcodeToName.get(conflictingBarcode)}"`
+        );
+        skipped += 1;
+        continue;
+      }
+    } else if (existingLooseNames.has(entry.name)) {
+      console.log(`  ⊘ Skipped "${entry.name}" — loose product with same name already exists`);
+      skipped += 1;
+      continue;
+    } else {
+      existingLooseNames.add(entry.name);
+    }
+
+    toInsert.push(entry);
+  }
+
+  if (toInsert.length === 0) {
+    return { inserted: 0, skipped };
+  }
+
+  const { startVersion } = await reserveCatalogVersions(toInsert.length);
+  const docs = toInsert.map((entry, idx) => ({
+    name: entry.name,
+    category: entry.category,
+    unit: entry.unit,
+    barcodes: entry.barcodes,
+    catalogVersion: startVersion + idx,
+    isActive: true,
+  }));
+
+  await MasterProduct.insertMany(docs, { ordered: false });
+
+  for (const doc of docs) {
+    console.log(`  ✓ Inserted "${doc.name}" (v${doc.catalogVersion})`);
+  }
+
+  return { inserted: docs.length, skipped };
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 
 async function main() {
-  const inputPath = process.argv[2]
-    ? path.resolve(process.argv[2])
-    : DEFAULT_DATA_PATH;
+  const inputPath = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_DATA_PATH;
 
   console.log(`[Seed] Reading catalog from: ${inputPath}`);
 
@@ -107,56 +202,8 @@ async function main() {
   // 4. Connect to MongoDB
   await connectDB();
 
-  let inserted = 0;
-  let skipped = 0;
-
   try {
-    for (const entry of validated) {
-      // 5a. Skip if any of the entry's barcodes already exist in MasterProduct
-      if (entry.barcodes.length > 0) {
-        const existingByBarcode = await MasterProduct.findOne({
-          barcodes: { $in: entry.barcodes },
-        })
-          .select('_id name')
-          .lean();
-
-        if (existingByBarcode) {
-          console.log(
-            `  ⊘ Skipped "${entry.name}" — barcode already exists on "${existingByBarcode.name}"`
-          );
-          skipped++;
-          continue;
-        }
-      } else {
-        // 5b. For loose products (barcodes: []), skip if same name already exists
-        const existingByName = await MasterProduct.findOne({
-          name: entry.name,
-          'barcodes.0': { $exists: false },
-        })
-          .select('_id')
-          .lean();
-
-        if (existingByName) {
-          console.log(`  ⊘ Skipped "${entry.name}" — loose product with same name already exists`);
-          skipped++;
-          continue;
-        }
-      }
-
-      // 6. Insert with the next catalogVersion
-      const catalogVersion = await getNextCatalogVersion();
-      const product = new MasterProduct({
-        name: entry.name,
-        category: entry.category,
-        unit: entry.unit,
-        barcodes: entry.barcodes,
-        catalogVersion,
-      });
-
-      await product.save();
-      console.log(`  ✓ Inserted "${entry.name}" (v${catalogVersion})`);
-      inserted++;
-    }
+    const { inserted, skipped } = await seedValidatedEntries(validated);
 
     console.log(
       `\n[Seed] Done. Inserted: ${inserted}, Skipped: ${skipped}, Total in file: ${validated.length}`
@@ -167,7 +214,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[Seed] Unexpected error:', err);
-  process.exit(1);
-});
+const isMainModule =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error('[Seed] Unexpected error:', err);
+    process.exit(1);
+  });
+}

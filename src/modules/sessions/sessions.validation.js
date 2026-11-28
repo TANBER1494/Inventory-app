@@ -16,17 +16,14 @@ const quantitySchema = z
     return Math.abs(scaled - Math.round(scaled)) < 1e-9;
   }, 'Quantity can have at most 3 decimal places');
 
+// Only the product reference and counted quantity are trusted from the client.
+// Item name/category/unit/barcodes/prices are always snapshotted from the database
+// StoreProduct (B3); any such client-sent fields are stripped by Zod and ignored.
 const sessionItemSchema = z
   .object({
     storeProductId: objectIdSchema.optional(),
-    tempId: z.string().trim().min(1).optional(),
-    name: z.string().trim().min(1, 'Item name is required'),
-    category: z.string().trim().min(1, 'Category cannot be empty').default('عام'),
-    unit: productUnitSchema.default('قطعة'),
-    barcodes: barcodesSchema.default([]),
+    tempId: z.string().trim().min(1).max(64).optional(),
     quantity: quantitySchema,
-    costPricePiasters: piasterSchema,
-    sellingPricePiasters: piasterSchema.nullable().optional().default(null),
   })
   .refine((item) => Boolean(item.storeProductId || item.tempId), {
     message: 'Each item must specify storeProductId or tempId',
@@ -46,11 +43,17 @@ const priceUpdateSchema = z
     }
   );
 
+const serverGeneratedIdSchema = z
+  .undefined({ error: 'IDs are server-generated; use tempId to reference new products' })
+  .optional();
+
 const newProductSchema = z.object({
-  storeProductId: objectIdSchema.optional(),
-  tempId: z.string().trim().min(1).optional(),
-  name: z.string().trim().min(1, 'Product name is required'),
-  category: z.string().trim().min(1, 'Category cannot be empty').default('عام'),
+  // M7: never accept client-supplied ObjectIds for new store products.
+  _id: serverGeneratedIdSchema,
+  storeProductId: serverGeneratedIdSchema,
+  tempId: z.string().trim().min(1).max(64).optional(),
+  name: z.string().trim().min(1, 'Product name is required').max(120),
+  category: z.string().trim().min(1, 'Category cannot be empty').max(120).default('عام'),
   unit: productUnitSchema.default('قطعة'),
   barcodes: barcodesSchema.default([]),
   costPricePiasters: piasterSchema.default(0),
@@ -61,7 +64,7 @@ const linkedBarcodeUpdateSchema = z
   .object({
     storeProductId: objectIdSchema,
     barcodes: barcodesSchema.optional(),
-    barcode: z.string().trim().min(1, 'Barcode cannot be empty').optional(),
+    barcode: z.string().trim().min(1, 'Barcode cannot be empty').max(64).optional(),
   })
   .transform((data) => {
     const merged = [...(data.barcodes || []), ...(data.barcode ? [data.barcode] : [])];
@@ -77,8 +80,8 @@ const linkedBarcodeUpdateSchema = z
 
 export const finalizeSessionSchema = {
   body: z.object({
-    sessionUuid: z.string().trim().min(1, 'sessionUuid is required'),
-    name: z.string().trim().min(1, 'Session name is required'),
+    sessionUuid: z.string().trim().min(1, 'sessionUuid is required').max(64),
+    name: z.string().trim().min(1, 'Session name is required').max(120),
     startedAt: z.coerce.date({ error: 'startedAt must be a valid date' }),
     items: z.array(sessionItemSchema).min(1, 'At least one inventory item is required'),
     catalogUpdates: z
@@ -86,6 +89,20 @@ export const finalizeSessionSchema = {
         priceUpdates: z.array(priceUpdateSchema).default([]),
         newProducts: z.array(newProductSchema).default([]),
         linkedBarcodes: z.array(linkedBarcodeUpdateSchema).default([]),
+      })
+      .superRefine((data, ctx) => {
+        const seen = new Set();
+        data.newProducts.forEach((product, index) => {
+          if (!product.tempId) return;
+          if (seen.has(product.tempId)) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['newProducts', index, 'tempId'],
+              message: `Duplicate tempId in newProducts: ${product.tempId}`,
+            });
+          }
+          seen.add(product.tempId);
+        });
       })
       .optional()
       .default({ priceUpdates: [], newProducts: [], linkedBarcodes: [] }),

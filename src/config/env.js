@@ -8,16 +8,17 @@ const optionalNonEmptyString = z.preprocess(
   z.string().trim().optional()
 );
 
-const envSchema = z.object({
+const envSchema = z
+  .object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   PORT: z.coerce.number().int().positive().default(5000),
   CORS_ORIGIN: z.string().trim().min(1).default('*'),
 
   MONGODB_URI: z.string().trim().min(1, 'MONGODB_URI is required'),
 
-  JWT_ACCESS_SECRET: z.string().trim().min(1, 'JWT_ACCESS_SECRET is required'),
+  JWT_ACCESS_SECRET: z.string().trim().min(32, 'JWT_ACCESS_SECRET must be at least 32 characters'),
   JWT_ACCESS_EXPIRES_IN: z.string().trim().min(1).default('15m'),
-  JWT_REFRESH_SECRET: z.string().trim().min(1, 'JWT_REFRESH_SECRET is required'),
+  JWT_REFRESH_SECRET: z.string().trim().min(32, 'JWT_REFRESH_SECRET must be at least 32 characters'),
   JWT_REFRESH_EXPIRES_IN: z.string().trim().min(1).default('90d'),
 
   GOOGLE_CLIENT_ID: optionalNonEmptyString,
@@ -30,7 +31,24 @@ const envSchema = z.object({
   FIREBASE_PRIVATE_KEY: optionalNonEmptyString.transform((val) =>
     val ? val.replace(/\\n/g, '\n') : undefined
   ),
-});
+  })
+  .superRefine((data, ctx) => {
+    if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['JWT_REFRESH_SECRET'],
+        message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET',
+      });
+    }
+
+    if (data.NODE_ENV === 'production' && data.CORS_ORIGIN === '*') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CORS_ORIGIN'],
+        message: 'CORS_ORIGIN=* is not allowed in production (credentials are enabled); list explicit origins',
+      });
+    }
+  });
 
 const parsed = envSchema.safeParse(process.env);
 

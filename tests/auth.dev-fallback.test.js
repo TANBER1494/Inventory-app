@@ -4,8 +4,8 @@ import { describe, it } from 'node:test';
 // Configure development environment without GOOGLE_CLIENT_ID to verify DEV_MOCK fallback.
 process.env.NODE_ENV = 'development';
 process.env.GOOGLE_CLIENT_ID = '';
-process.env.JWT_ACCESS_SECRET = 'dev_access_secret_1234567890';
-process.env.JWT_REFRESH_SECRET = 'dev_refresh_secret_1234567890';
+process.env.JWT_ACCESS_SECRET = 'dev_access_secret_1234567890_padded_32+';
+process.env.JWT_REFRESH_SECRET = 'dev_refresh_secret_1234567890_padded_32+';
 process.env.MONGODB_URI = 'mongodb://localhost:27017/inventory_app_dev';
 
 const { verifyGoogleToken } = await import('../src/modules/auth/auth.service.js');

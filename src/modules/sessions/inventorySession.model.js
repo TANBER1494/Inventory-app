@@ -98,13 +98,11 @@ const inventorySessionSchema = new mongoose.Schema(
       required: true,
       unique: true,
       trim: true,
-      index: true,
     },
     storeId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
-      index: true,
     },
     name: {
       type: String,
@@ -152,8 +150,9 @@ const inventorySessionSchema = new mongoose.Schema(
       type: Number,
       default: null,
       validate: {
-        validator: (value) => value === null || isNonNegativeInteger(value),
-        message: 'totalExpectedProfitPiasters must be null or a non-negative integer',
+        // Signed: negative values record an expected loss when selling below cost (H6).
+        validator: (value) => value === null || Number.isSafeInteger(value),
+        message: 'totalExpectedProfitPiasters must be null or a safe integer',
       },
     },
   },

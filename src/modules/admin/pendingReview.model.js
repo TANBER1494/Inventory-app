@@ -7,7 +7,6 @@ const pendingReviewSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      index: true,
     },
     suggestedNames: {
       type: [String],
@@ -46,6 +45,22 @@ const pendingReviewSchema = new mongoose.Schema(
     resolvedMasterProductId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'MasterProduct',
+      default: null,
+    },
+    // Audit trail: which admin resolved the review, when, and why (if rejected).
+    reviewedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    reviewedAt: {
+      type: Date,
+      default: null,
+    },
+    rejectionReason: {
+      type: String,
+      trim: true,
+      maxlength: 300,
       default: null,
     },
   },

@@ -20,5 +20,5 @@ export const productUnitSchema = z.enum(PRODUCT_UNITS);
  * Validates and normalizes an array of barcode strings (trimmed, non-empty, unique).
  */
 export const barcodesSchema = z
-  .array(z.string().trim().min(1, 'Barcode cannot be empty'))
+  .array(z.string().trim().min(1, 'Barcode cannot be empty').max(64, 'Barcode must be at most 64 characters'))
   .transform((items) => normalizeBarcodes(items));

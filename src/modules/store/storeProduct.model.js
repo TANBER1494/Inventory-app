@@ -17,7 +17,6 @@ const storeProductSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
       required: true,
-      index: true,
     },
     masterProductId: {
       type: mongoose.Schema.Types.ObjectId,
@@ -85,6 +84,21 @@ storeProductSchema.index(
     },
   }
 );
+
+// Enforce at most one StoreProduct per (storeId, masterProductId) when linked to a MasterProduct,
+// preventing duplicate linked items under concurrent master catalog syncs.
+storeProductSchema.index(
+  { storeId: 1, masterProductId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      masterProductId: { $type: 'objectId' },
+    },
+  }
+);
+
+// Support fast sorted pagination of active store products per store.
+storeProductSchema.index({ storeId: 1, isDeleted: 1, name: 1 });
 
 export const StoreProduct = mongoose.model('StoreProduct', storeProductSchema);
 

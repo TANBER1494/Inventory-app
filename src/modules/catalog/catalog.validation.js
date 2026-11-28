@@ -3,8 +3,8 @@ import { barcodesSchema, objectIdSchema, productUnitSchema } from '../../shared/
 
 export const createMasterProductSchema = {
   body: z.object({
-    name: z.string().trim().min(1, 'Product name is required'),
-    category: z.string().trim().min(1, 'Category cannot be empty').default('عام'),
+    name: z.string().trim().min(1, 'Product name is required').max(120),
+    category: z.string().trim().min(1, 'Category cannot be empty').max(120).default('عام'),
     unit: productUnitSchema.default('قطعة'),
     barcodes: barcodesSchema.default([]),
   }),
@@ -16,8 +16,8 @@ export const updateMasterProductSchema = {
   }),
   body: z
     .object({
-      name: z.string().trim().min(1, 'Product name cannot be empty').optional(),
-      category: z.string().trim().min(1, 'Category cannot be empty').optional(),
+      name: z.string().trim().min(1, 'Product name cannot be empty').max(120).optional(),
+      category: z.string().trim().min(1, 'Category cannot be empty').max(120).optional(),
       unit: productUnitSchema.optional(),
       isActive: z.boolean().optional(),
       addBarcodes: barcodesSchema.optional(),
@@ -37,8 +37,8 @@ export const updateMasterProductSchema = {
 
 export const listMasterProductsSchema = {
   query: z.object({
-    search: z.string().trim().min(1).optional(),
-    category: z.string().trim().min(1).optional(),
+    search: z.string().trim().min(1).max(100).optional(),
+    category: z.string().trim().min(1).max(120).optional(),
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(50),
   }),

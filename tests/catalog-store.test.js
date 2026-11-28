@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, describe, it, mock } from 'node:test';
-import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 
 process.env.NODE_ENV = 'test';
-process.env.JWT_ACCESS_SECRET = 'test_access_secret_1234567890';
+process.env.JWT_ACCESS_SECRET = 'test_access_secret_1234567890_padded_32+';
 process.env.JWT_ACCESS_EXPIRES_IN = '15m';
-process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_1234567890';
+process.env.JWT_REFRESH_SECRET = 'test_refresh_secret_1234567890_padded_32+';
 process.env.JWT_REFRESH_EXPIRES_IN = '90d';
 process.env.MONGODB_URI = 'mongodb://localhost:27017/inventory_app_test';
 process.env.GOOGLE_CLIENT_ID = 'test-google-client-id';
@@ -14,9 +13,17 @@ process.env.ADMIN_EMAIL = 'admin@inventory.eg';
 
 const { default: app } = await import('../src/app.js');
 const { env } = await import('../src/config/env.js');
+const { signAccessToken: signTestAccessToken } = await import('../src/shared/utils/jwt.js');
+const { PendingReview } = await import('../src/modules/admin/pendingReview.model.js');
 const { User } = await import('../src/modules/auth/user.model.js');
+const { getNextCatalogVersion, reserveCatalogVersions } = await import(
+  '../src/modules/catalog/catalog.service.js'
+);
+const { Counter } = await import('../src/modules/catalog/counter.model.js');
 const { MasterProduct } = await import('../src/modules/catalog/masterProduct.model.js');
+const { InventorySession } = await import('../src/modules/sessions/inventorySession.model.js');
 const { StoreProduct } = await import('../src/modules/store/storeProduct.model.js');
+const { seedValidatedEntries } = await import('../src/scripts/seedMasterCatalog.js');
 
 /**
  * Evaluates a subset of MongoDB query operators used by catalog/store services.
@@ -36,8 +43,16 @@ function matchesFilter(record, filter = {}) {
       typeof condition === 'object' &&
       !Array.isArray(condition) &&
       !(condition instanceof mongoose.Types.ObjectId) &&
-      !(condition instanceof RegExp)
+      !(condition instanceof RegExp) &&
+      !(condition instanceof Date)
     ) {
+      if ('$exists' in condition) {
+        if (key === 'barcodes.0') {
+          const hasFirst = Array.isArray(record.barcodes) && record.barcodes.length > 0;
+          if (Boolean(condition.$exists) !== hasFirst) return false;
+          continue;
+        }
+      }
       if ('$in' in condition) {
         const candidates = condition.$in;
         if (Array.isArray(value)) {
@@ -50,7 +65,9 @@ function matchesFilter(record, filter = {}) {
         if (String(value) === String(condition.$ne)) return false;
       }
       if ('$gt' in condition) {
-        if (!(value > condition.$gt)) return false;
+        const left = value instanceof Date ? value.getTime() : value;
+        const right = condition.$gt instanceof Date ? condition.$gt.getTime() : condition.$gt;
+        if (!(left > right)) return false;
       }
       continue;
     }
@@ -160,8 +177,11 @@ function createQueryChain(recordsProvider, { single = false } = {}) {
  */
 function createInMemoryDatabase() {
   const users = new Map();
+  const counters = new Map();
   const masterProducts = new Map();
   const storeProducts = new Map();
+  const storeFindSelectCalls = [];
+  let simulateBulkWriteDuplicateIndices = null;
 
   function wrapUser(raw) {
     if (!raw) return null;
@@ -278,6 +298,40 @@ function createInMemoryDatabase() {
     }, { single: true })
   );
 
+  mock.method(Counter, 'findById', (id) =>
+    createQueryChain(async () => {
+      const rec = counters.get(String(id));
+      return rec ? [{ ...rec }] : [];
+    }, { single: true })
+  );
+
+  mock.method(Counter, 'findOneAndUpdate', async (filter = {}, update = {}, options = {}) => {
+    const id = String(filter._id);
+    let rec = counters.get(id);
+
+    if (!rec) {
+      if (!options.upsert) {
+        return null;
+      }
+      rec = {
+        _id: id,
+        seq: update?.$setOnInsert?.seq ?? 0,
+      };
+      if (update?.$inc?.seq) {
+        rec.seq += update.$inc.seq;
+      }
+      counters.set(id, rec);
+      return { ...rec };
+    }
+
+    if (update?.$inc?.seq) {
+      rec.seq += update.$inc.seq;
+      counters.set(id, rec);
+    }
+
+    return { ...rec };
+  });
+
   mock.method(MasterProduct, 'findOne', (filter = {}) =>
     createQueryChain(
       async () =>
@@ -307,6 +361,17 @@ function createInMemoryDatabase() {
     Array.from(masterProducts.values()).filter((rec) => matchesFilter(rec, filter)).length
   );
 
+  mock.method(MasterProduct, 'insertMany', async (docs = []) => {
+    const inserted = [];
+    for (const raw of docs) {
+      const doc = new MasterProduct(raw);
+      if (!doc._id) doc._id = new mongoose.Types.ObjectId();
+      await wrapMasterProduct(doc).save();
+      inserted.push(doc);
+    }
+    return inserted;
+  });
+
   mock.method(MasterProduct.prototype, 'save', async function saveMasterProto() {
     if (!this._id) this._id = new mongoose.Types.ObjectId();
     return wrapMasterProduct(this).save();
@@ -322,13 +387,105 @@ function createInMemoryDatabase() {
     )
   );
 
-  mock.method(StoreProduct, 'find', (filter = {}) =>
-    createQueryChain(async () =>
+  mock.method(StoreProduct, 'find', (filter = {}) => {
+    const chain = createQueryChain(async () =>
       Array.from(storeProducts.values())
         .filter((rec) => matchesFilter(rec, filter))
         .map(wrapStoreProduct)
-    )
+    );
+    const originalSelect = chain.select.bind(chain);
+    chain.select = (fields) => {
+      storeFindSelectCalls.push(fields);
+      return originalSelect(fields);
+    };
+    return chain;
+  });
+
+  mock.method(StoreProduct, 'countDocuments', async (filter = {}) =>
+    Array.from(storeProducts.values()).filter((rec) => matchesFilter(rec, filter)).length
   );
+
+  mock.method(StoreProduct, 'bulkWrite', async (ops = [], _options = {}) => {
+    const writeErrors = [];
+    const forcedDupIndices = simulateBulkWriteDuplicateIndices;
+    simulateBulkWriteDuplicateIndices = null;
+
+    for (let index = 0; index < ops.length; index += 1) {
+      const op = ops[index];
+
+      if (forcedDupIndices && forcedDupIndices.includes(index)) {
+        writeErrors.push({ index, code: 11000, errmsg: 'E11000 duplicate key race' });
+        continue;
+      }
+
+      if (op.insertOne) {
+        const doc = op.insertOne.document;
+        const id = doc._id || new mongoose.Types.ObjectId();
+        const barcodes = doc.barcodes || [];
+
+        // Enforce partial unique index { storeId: 1, masterProductId: 1 }
+        if (doc.masterProductId) {
+          const dupMaster = Array.from(storeProducts.values()).some(
+            (other) =>
+              String(other.storeId) === String(doc.storeId) &&
+              other.masterProductId &&
+              String(other.masterProductId) === String(doc.masterProductId)
+          );
+          if (dupMaster) {
+            writeErrors.push({ index, code: 11000, errmsg: 'Duplicate storeId + masterProductId' });
+            continue;
+          }
+        }
+
+        // Enforce partial unique index { storeId: 1, barcodes: 1 } when isDeleted: false
+        if (barcodes.length > 0 && doc.isDeleted === false) {
+          const dupBarcode = Array.from(storeProducts.values()).some(
+            (other) =>
+              other.isDeleted === false &&
+              String(other.storeId) === String(doc.storeId) &&
+              other.barcodes.some((bc) => barcodes.includes(bc))
+          );
+          if (dupBarcode) {
+            writeErrors.push({ index, code: 11000, errmsg: 'Duplicate storeId + barcodes' });
+            continue;
+          }
+        }
+
+        storeProducts.set(id.toString(), {
+          _id: id,
+          storeId: doc.storeId,
+          masterProductId: doc.masterProductId ?? null,
+          name: doc.name,
+          category: doc.category ?? 'عام',
+          unit: doc.unit ?? 'قطعة',
+          barcodes: [...barcodes],
+          costPricePiasters: doc.costPricePiasters ?? 0,
+          sellingPricePiasters: doc.sellingPricePiasters ?? null,
+          isDeleted: doc.isDeleted ?? false,
+          createdAt: doc.createdAt || new Date(),
+          updatedAt: doc.updatedAt || new Date(),
+        });
+      } else if (op.updateOne) {
+        const { filter, update } = op.updateOne;
+        const target = Array.from(storeProducts.values()).find((rec) => matchesFilter(rec, filter));
+        if (!target) continue;
+
+        const toAdd = update?.$addToSet?.barcodes?.$each || [];
+        const merged = [...new Set([...(target.barcodes || []), ...toAdd])];
+        target.barcodes = merged;
+        target.updatedAt = new Date();
+      }
+    }
+
+    if (writeErrors.length > 0) {
+      const err = new Error('Bulk write duplicate key error');
+      err.code = 11000;
+      err.writeErrors = writeErrors;
+      throw err;
+    }
+
+    return { ok: 1 };
+  });
 
   mock.method(StoreProduct.prototype, 'save', async function saveStoreProto() {
     if (!this._id) this._id = new mongoose.Types.ObjectId();
@@ -351,11 +508,21 @@ function createInMemoryDatabase() {
       updatedAt: new Date(),
     };
     users.set(id.toString(), record);
-    const token = jwt.sign({ sub: id.toString(), role }, env.JWT_ACCESS_SECRET);
+    const token = signTestAccessToken({ sub: id.toString(), role });
     return { id: id.toString(), token, record };
   }
 
-  return { users, masterProducts, storeProducts, seedUser };
+  return {
+    users,
+    counters,
+    masterProducts,
+    storeProducts,
+    storeFindSelectCalls,
+    setSimulateBulkWriteDuplicateIndices(indices) {
+      simulateBulkWriteDuplicateIndices = indices;
+    },
+    seedUser,
+  };
 }
 
 async function requestJson(baseUrl, method, path, { body, token } = {}) {
@@ -396,8 +563,8 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
     return baseUrl;
   }
 
-  describe('StoreProduct model schema and partial unique index', () => {
-    it('defines compound unique partial index on { storeId: 1, barcodes: 1 }', () => {
+  describe('StoreProduct model schema, indexes, and deduplicated schema indexes', () => {
+    it('defines partial unique indexes on barcodes and masterProductId, plus { storeId, isDeleted, name }', () => {
       const indexes = StoreProduct.schema.indexes();
       const barcodeIndex = indexes.find(
         ([fields]) => fields.storeId === 1 && fields.barcodes === 1
@@ -409,6 +576,26 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
         'barcodes.0': { $exists: true },
         isDeleted: false,
       });
+
+      const masterLinkIndex = indexes.find(
+        ([fields]) => fields.storeId === 1 && fields.masterProductId === 1
+      );
+      assert.ok(masterLinkIndex, 'Expected partial unique index on { storeId: 1, masterProductId: 1 }');
+      assert.equal(masterLinkIndex[1].unique, true);
+      assert.deepEqual(masterLinkIndex[1].partialFilterExpression, {
+        masterProductId: { $type: 'objectId' },
+      });
+
+      const sortedListIndex = indexes.find(
+        ([fields]) => fields.storeId === 1 && fields.isDeleted === 1 && fields.name === 1
+      );
+      assert.ok(sortedListIndex, 'Expected compound index on { storeId: 1, isDeleted: 1, name: 1 }');
+
+      // Verify duplicate index: true declarations were removed (M10)
+      assert.equal(User.schema.path('googleId').options.index, undefined);
+      assert.equal(InventorySession.schema.path('sessionUuid').options.index, undefined);
+      assert.equal(InventorySession.schema.path('storeId').options.index, undefined);
+      assert.equal(PendingReview.schema.path('barcode').options.index, undefined);
     });
 
     it('enforces integer piasters and normalizes barcodes', async () => {
@@ -536,6 +723,53 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
       assert.equal(listRes.body.data.items.length, 1);
       assert.equal(listRes.body.data.items[0]._id, create1.body.data._id);
     });
+
+    it('initializes atomic Counter above existing MasterProduct versions and seeds in bulk without N+1 queries', async () => {
+      const db = createInMemoryDatabase();
+
+      // Pre-existing Atlas master product at catalogVersion 10 before Counter doc exists
+      const existingId = new mongoose.Types.ObjectId();
+      db.masterProducts.set(existingId.toString(), {
+        _id: existingId,
+        name: 'Existing Atlas Product',
+        category: 'عام',
+        unit: 'قطعة',
+        barcodes: ['6229990001'],
+        catalogVersion: 10,
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const nextVer = await getNextCatalogVersion();
+      assert.equal(nextVer, 11);
+      assert.equal(db.counters.get('catalogVersion').seq, 11);
+
+      const batch = await reserveCatalogVersions(3);
+      assert.deepEqual(batch, { startVersion: 12, endVersion: 14 });
+
+      // Seed 3 entries (1 duplicate barcode + 2 fresh) in bulk without N+1 queries
+      const findCallsBefore = MasterProduct.find.mock.callCount();
+      const counterCallsBefore = Counter.findOneAndUpdate.mock.callCount();
+      const insertManyCallsBefore = MasterProduct.insertMany.mock.callCount();
+
+      const seedResult = await seedValidatedEntries([
+        { name: 'Dup Item', category: 'عام', unit: 'قطعة', barcodes: ['6229990001'] },
+        { name: 'Fresh Item 1', category: 'عام', unit: 'قطعة', barcodes: ['6229990002'] },
+        { name: 'Fresh Loose Item', category: 'بقالة', unit: 'كيلو', barcodes: [] },
+      ]);
+
+      assert.deepEqual(seedResult, { inserted: 2, skipped: 1 });
+      assert.equal(MasterProduct.find.mock.callCount() - findCallsBefore, 1);
+      assert.equal(Counter.findOneAndUpdate.mock.callCount() - counterCallsBefore, 1);
+      assert.equal(MasterProduct.insertMany.mock.callCount() - insertManyCallsBefore, 1);
+      assert.equal(db.counters.get('catalogVersion').seq, 16);
+
+      const versions = Array.from(db.masterProducts.values())
+        .map((p) => p.catalogVersion)
+        .sort((a, b) => a - b);
+      assert.deepEqual(versions, [10, 15, 16]);
+    });
   });
 
   describe('Store Catalog CRUD & Multi-Barcode Uniqueness (/api/store/products)', () => {
@@ -636,10 +870,54 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
       });
       assert.equal(reuseRes.status, 201);
 
-      // GET /api/store/products returns only active items for Store A (loose1, loose2, reuseRes)
+      // GET /api/store/products returns paginated { items, pagination } for active items in Store A
       const listA = await requestJson(url, 'GET', '/api/store/products', { token: storeA.token });
       assert.equal(listA.status, 200);
-      assert.equal(listA.body.data.length, 3);
+      assert.equal(listA.body.data.items.length, 3);
+      assert.deepEqual(listA.body.data.pagination, {
+        page: 1,
+        limit: 100,
+        total: 3,
+        totalPages: 1,
+      });
+
+      // Pagination with page & limit
+      const page2 = await requestJson(url, 'GET', '/api/store/products?page=2&limit=2', {
+        token: storeA.token,
+      });
+      assert.equal(page2.status, 200);
+      assert.equal(page2.body.data.items.length, 1);
+      assert.deepEqual(page2.body.data.pagination, {
+        page: 2,
+        limit: 2,
+        total: 3,
+        totalPages: 2,
+      });
+
+      // Limit > 500 rejected with 400
+      const badLimit = await requestJson(url, 'GET', '/api/store/products?limit=501', {
+        token: storeA.token,
+      });
+      assert.equal(badLimit.status, 400);
+
+      // updatedAfter ISO date filter
+      const cutoff = new Date(Date.now() - 60_000);
+      const olderTime = new Date(Date.now() - 120_000);
+      const newerTime = new Date(Date.now() - 10_000);
+      db.storeProducts.get(loose1.body.data._id).updatedAt = olderTime;
+      db.storeProducts.get(loose2.body.data._id).updatedAt = olderTime;
+      db.storeProducts.get(reuseRes.body.data._id).updatedAt = newerTime;
+
+      const incremental = await requestJson(
+        url,
+        'GET',
+        `/api/store/products?updatedAfter=${encodeURIComponent(cutoff.toISOString())}`,
+        { token: storeA.token }
+      );
+      assert.equal(incremental.status, 200);
+      assert.equal(incremental.body.data.items.length, 1);
+      assert.equal(incremental.body.data.items[0]._id, reuseRes.body.data._id);
+      assert.equal(incremental.body.data.pagination.total, 1);
     });
   });
 
@@ -707,8 +985,13 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
         addedCount: 3, // M2, M3, M4 (M1 skipped)
         updatedBarcodesCount: 0,
         catalogVersion: 4,
+        deactivatedMasterProductIds: [],
       });
       assert.equal(db.users.get(owner.id).lastSyncedCatalogVersion, 4);
+      assert.ok(
+        db.storeFindSelectCalls.includes('_id masterProductId barcodes isDeleted'),
+        'Expected syncMasterCatalog to project minimal StoreProduct fields'
+      );
 
       const syncedM2 = sync1.body.data.products.find(
         (p) => p.masterProductId === m2.body.data._id
@@ -762,6 +1045,19 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
       assert.equal(patchM3.status, 200);
       assert.equal(patchM3.body.data.catalogVersion, 6);
 
+      // Admin deactivates M4 -> bumps version to 7 and should appear in deactivatedMasterProductIds
+      const deactivateM4 = await requestJson(
+        url,
+        'PATCH',
+        `/api/catalog/master/${m4.body.data._id}`,
+        {
+          token: admin.token,
+          body: { isActive: false },
+        }
+      );
+      assert.equal(deactivateM4.status, 200);
+      assert.equal(deactivateM4.body.data.catalogVersion, 7);
+
       // Sync #2
       const sync2 = await requestJson(url, 'POST', '/api/store/sync-master', {
         token: owner.token,
@@ -770,9 +1066,10 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
       assert.deepEqual(sync2.body.data.summary, {
         addedCount: 0,
         updatedBarcodesCount: 1, // Only M2-NEW-PACK appended; CONFLICT-ALL ignored; deleted M3 skipped
-        catalogVersion: 6,
+        catalogVersion: 7,
+        deactivatedMasterProductIds: [m4.body.data._id],
       });
-      assert.equal(db.users.get(owner.id).lastSyncedCatalogVersion, 6);
+      assert.equal(db.users.get(owner.id).lastSyncedCatalogVersion, 7);
 
       // Verify M2 kept merchant's custom name & prices, and appended only 'M2-NEW-PACK'
       const updatedM2 = sync2.body.data.products.find(
@@ -788,6 +1085,35 @@ describe('Master Catalog, Store Catalog, and Non-Destructive Sync Engine', () =>
         (p) => p.masterProductId === m3.body.data._id
       );
       assert.equal(revivedM3, undefined);
+
+      // Sync #3: simulate concurrent 11000 duplicate-key race during bulkWrite
+      const m5 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'منتج سباق 1', barcodes: ['RACE-1'] },
+      });
+      const m6 = await requestJson(url, 'POST', '/api/catalog/master', {
+        token: admin.token,
+        body: { name: 'منتج سباق 2', barcodes: ['RACE-2'] },
+      });
+      assert.equal(m5.status, 201);
+      assert.equal(m6.status, 201);
+
+      // Force op 0 (m5) to hit a concurrent 11000 error while op 1 (m6) succeeds
+      db.setSimulateBulkWriteDuplicateIndices([0]);
+      const sync3 = await requestJson(url, 'POST', '/api/store/sync-master', {
+        token: owner.token,
+      });
+      assert.equal(sync3.status, 200);
+      assert.deepEqual(sync3.body.data.summary, {
+        addedCount: 1,
+        updatedBarcodesCount: 0,
+        catalogVersion: 9,
+        deactivatedMasterProductIds: [],
+      });
+      assert.ok(
+        sync3.body.data.products.some((p) => p.masterProductId === m6.body.data._id),
+        'Expected non-conflicting item to be inserted despite concurrent 11000 error on sibling op'
+      );
     });
   });
 });

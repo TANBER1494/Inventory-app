@@ -65,8 +65,8 @@ function mapNormalizedPrices(data) {
 export const createStoreProductSchema = {
   body: z
     .object({
-      name: z.string().trim().min(1, 'Product name is required'),
-      category: z.string().trim().min(1, 'Category cannot be empty').default('عام'),
+      name: z.string().trim().min(1, 'Product name is required').max(120),
+      category: z.string().trim().min(1, 'Category cannot be empty').max(120).default('عام'),
       unit: productUnitSchema.default('قطعة'),
       barcodes: barcodesSchema.default([]),
       costPricePiasters: piasterSchema.optional(),
@@ -92,8 +92,8 @@ export const updateStoreProductSchema = {
   }),
   body: z
     .object({
-      name: z.string().trim().min(1, 'Product name cannot be empty').optional(),
-      category: z.string().trim().min(1, 'Category cannot be empty').optional(),
+      name: z.string().trim().min(1, 'Product name cannot be empty').max(120).optional(),
+      category: z.string().trim().min(1, 'Category cannot be empty').max(120).optional(),
       unit: productUnitSchema.optional(),
       costPricePiasters: piasterSchema.optional(),
       costPriceEgp: egpToPiasterSchema.optional(),
@@ -132,7 +132,13 @@ export const storeProductIdParamSchema = {
 
 export const listStoreProductsSchema = {
   query: z.object({
-    search: z.string().trim().min(1).optional(),
-    category: z.string().trim().min(1).optional(),
+    search: z.string().trim().min(1).max(100).optional(),
+    category: z.string().trim().min(1).max(120).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(500).default(100),
+    updatedAfter: z.iso
+      .datetime({ offset: true, error: 'updatedAfter must be a valid ISO 8601 date string' })
+      .transform((val) => new Date(val))
+      .optional(),
   }),
 };

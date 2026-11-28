@@ -4,8 +4,19 @@ import { env } from './config/env.js';
 
 let server;
 
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+function armForcedExit() {
+  const timer = setTimeout(() => {
+    console.error('Graceful shutdown timed out. Forcing exit.');
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  timer.unref();
+}
+
 async function shutdown(signal) {
   console.log(`\n${signal} received. Shutting down gracefully...`);
+  armForcedExit();
   if (server) {
     server.close(async () => {
       await disconnectDB();
@@ -25,6 +36,7 @@ process.on('uncaughtException', (err) => {
 
 process.on('unhandledRejection', (reason) => {
   console.error('Unhandled Rejection:', reason);
+  armForcedExit();
   if (server) {
     server.close(async () => {
       await disconnectDB();

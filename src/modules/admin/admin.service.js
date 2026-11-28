@@ -1,7 +1,8 @@
+import mongoose from 'mongoose';
 import { env } from '../../config/env.js';
-import { getFirebaseMessaging } from '../../config/firebase.js';
+import firebaseConfig from '../../config/firebase.js';
 import { ApiError } from '../../shared/utils/ApiError.js';
-import { getNextCatalogVersion } from '../catalog/catalog.service.js';
+import { getCurrentCatalogVersion, getNextCatalogVersion } from '../catalog/catalog.service.js';
 import { MasterProduct } from '../catalog/masterProduct.model.js';
 import { PendingReview } from './pendingReview.model.js';
 
@@ -38,85 +39,124 @@ export async function listPendingReviews(query = {}) {
 }
 
 /**
- * Approves a PENDING barcode review by either creating a new MasterProduct
- * or attaching the barcode to an existing targetMasterProductId, bumping catalogVersion.
+ * Converts a guarded-save miss (review no longer PENDING) into a 409 ApiError.
  *
- * @param {string} reviewId
- * @param {{ targetMasterProductId?: string, name?: string, category?: string, unit?: string }} payload
+ * @param {unknown} err
  */
-export async function approvePendingReview(reviewId, payload) {
-  const review = await PendingReview.findById(reviewId);
-  if (!review) {
-    throw new ApiError(404, 'Pending review not found');
+function mapConcurrentReviewError(err) {
+  if (err?.name === 'DocumentNotFoundError') {
+    return new ApiError(409, 'Review was already resolved by another request');
   }
-
-  if (review.status !== 'PENDING') {
-    throw new ApiError(409, `Review has already been ${review.status.toLowerCase()}`);
-  }
-
-  let masterProduct;
-
-  if (payload.targetMasterProductId) {
-    masterProduct = await MasterProduct.findById(payload.targetMasterProductId);
-    if (!masterProduct) {
-      throw new ApiError(404, 'Target master product not found');
-    }
-
-    const conflictingMaster = await MasterProduct.findOne({
-      _id: { $ne: masterProduct._id },
-      barcodes: review.barcode,
-    })
-      .select('_id')
-      .lean();
-
-    if (conflictingMaster) {
-      throw new ApiError(409, 'Barcode is already assigned to another master product');
-    }
-
-    const existingBarcodes = new Set(masterProduct.barcodes || []);
-    if (!existingBarcodes.has(review.barcode)) {
-      masterProduct.barcodes = [...(masterProduct.barcodes || []), review.barcode];
-    }
-
-    masterProduct.catalogVersion = await getNextCatalogVersion();
-    await masterProduct.save();
-  } else {
-    const conflictingMaster = await MasterProduct.findOne({ barcodes: review.barcode })
-      .select('_id')
-      .lean();
-
-    if (conflictingMaster) {
-      throw new ApiError(409, 'Barcode already exists in the master catalog');
-    }
-
-    const catalogVersion = await getNextCatalogVersion();
-    masterProduct = new MasterProduct({
-      name: payload.name,
-      category: payload.category ?? review.category ?? 'عام',
-      unit: payload.unit ?? review.unit ?? 'قطعة',
-      barcodes: [review.barcode],
-      catalogVersion,
-    });
-
-    await masterProduct.save();
-  }
-
-  review.status = 'APPROVED';
-  review.resolvedMasterProductId = masterProduct._id;
-  await review.save();
-
-  return {
-    review,
-    masterProduct,
-  };
+  return err;
 }
 
 /**
- * Rejects a PENDING barcode review.
+ * Approves a PENDING barcode review by either creating a new MasterProduct
+ * or attaching the barcode to an existing targetMasterProductId, bumping catalogVersion.
+ *
+ * The MasterProduct write, catalogVersion counter bump, and PendingReview status/audit
+ * update all commit atomically inside a single MongoDB transaction (H1).
  *
  * @param {string} reviewId
+ * @param {{ targetMasterProductId?: string, name?: string, category?: string, unit?: string }} payload
+ * @param {import('mongoose').Types.ObjectId | string} reviewerId
  */
-export async function rejectPendingReview(reviewId) {
+export async function approvePendingReview(reviewId, payload, reviewerId) {
+  const dbSession = await mongoose.startSession();
+  let result;
+
+  try {
+    await dbSession.withTransaction(async () => {
+      result = null;
+
+      const review = await PendingReview.findById(reviewId).session(dbSession);
+      if (!review) {
+        throw new ApiError(404, 'Pending review not found');
+      }
+
+      if (review.status !== 'PENDING') {
+        throw new ApiError(409, `Review has already been ${review.status.toLowerCase()}`);
+      }
+
+      let masterProduct;
+
+      if (payload.targetMasterProductId) {
+        masterProduct = await MasterProduct.findById(payload.targetMasterProductId).session(
+          dbSession
+        );
+        if (!masterProduct) {
+          throw new ApiError(404, 'Target master product not found');
+        }
+
+        const conflictingMaster = await MasterProduct.findOne({
+          _id: { $ne: masterProduct._id },
+          barcodes: review.barcode,
+        })
+          .session(dbSession)
+          .select('_id')
+          .lean();
+
+        if (conflictingMaster) {
+          throw new ApiError(409, 'Barcode is already assigned to another master product');
+        }
+
+        const existingBarcodes = new Set(masterProduct.barcodes || []);
+        if (!existingBarcodes.has(review.barcode)) {
+          masterProduct.barcodes = [...(masterProduct.barcodes || []), review.barcode];
+        }
+
+        masterProduct.catalogVersion = await getNextCatalogVersion({ session: dbSession });
+        await masterProduct.save({ session: dbSession });
+      } else {
+        const conflictingMaster = await MasterProduct.findOne({ barcodes: review.barcode })
+          .session(dbSession)
+          .select('_id')
+          .lean();
+
+        if (conflictingMaster) {
+          throw new ApiError(409, 'Barcode already exists in the master catalog');
+        }
+
+        const catalogVersion = await getNextCatalogVersion({ session: dbSession });
+        masterProduct = new MasterProduct({
+          name: payload.name,
+          category: payload.category ?? review.category ?? 'عام',
+          unit: payload.unit ?? review.unit ?? 'قطعة',
+          barcodes: [review.barcode],
+          catalogVersion,
+        });
+
+        await masterProduct.save({ session: dbSession });
+      }
+
+      review.status = 'APPROVED';
+      review.resolvedMasterProductId = masterProduct._id;
+      review.reviewedBy = reviewerId ?? null;
+      review.reviewedAt = new Date();
+      review.rejectionReason = null;
+      // Guard against a concurrent resolution between read and write.
+      review.$where = { status: 'PENDING' };
+      await review.save({ session: dbSession });
+
+      result = { review, masterProduct };
+    });
+  } catch (err) {
+    throw mapConcurrentReviewError(err);
+  } finally {
+    await dbSession.endSession();
+  }
+
+  return result;
+}
+
+/**
+ * Rejects a PENDING barcode review, recording who rejected it, when, and why (L2).
+ *
+ * @param {string} reviewId
+ * @param {import('mongoose').Types.ObjectId | string} reviewerId
+ * @param {{ reason?: string }} [payload]
+ */
+export async function rejectPendingReview(reviewId, reviewerId, payload = {}) {
   const review = await PendingReview.findById(reviewId);
   if (!review) {
     throw new ApiError(404, 'Pending review not found');
@@ -127,7 +167,17 @@ export async function rejectPendingReview(reviewId) {
   }
 
   review.status = 'REJECTED';
-  await review.save();
+  review.reviewedBy = reviewerId ?? null;
+  review.reviewedAt = new Date();
+  review.rejectionReason = payload?.reason ?? null;
+  // Guard against a concurrent approval between read and write.
+  review.$where = { status: 'PENDING' };
+
+  try {
+    await review.save();
+  } catch (err) {
+    throw mapConcurrentReviewError(err);
+  }
 
   return review;
 }
@@ -141,7 +191,7 @@ export async function rejectPendingReview(reviewId) {
  */
 export async function broadcastCatalogUpdate(payload) {
   const latestCatalogVersion =
-    payload.catalogVersion ?? Math.max((await getNextCatalogVersion()) - 1, 0);
+    payload.catalogVersion ?? (await getCurrentCatalogVersion());
 
   const message = {
     topic: CATALOG_UPDATES_TOPIC,
@@ -155,7 +205,7 @@ export async function broadcastCatalogUpdate(payload) {
     },
   };
 
-  const messaging = getFirebaseMessaging();
+  const messaging = firebaseConfig.getFirebaseMessaging();
 
   if (!messaging) {
     if (env.NODE_ENV === 'production') {

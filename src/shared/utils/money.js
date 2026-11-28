@@ -22,14 +22,44 @@ export function egpToPiasters(amount) {
     throw new ApiError(400, 'Amount must be a finite non-negative number');
   }
 
-  const piasters = Math.round(numericAmount * 100);
+  // Use the shortest round-trip decimal string (e.g. 1.005 -> "1.005"), expanding exponents.
+  const trimmed = typeof amount === 'string' ? amount.trim() : null;
+  const decimalString =
+    trimmed !== null && /^\d*\.?\d*$/.test(trimmed)
+      ? trimmed
+      : toPlainDecimalString(numericAmount);
 
-  if (!Number.isSafeInteger(piasters)) {
+  const match = /^[+]?(\d*)(?:\.(\d*))?$/.exec(decimalString);
+  if (!match || (match[1] === '' && !match[2])) {
+    throw new ApiError(400, 'Amount must be a valid non-negative number');
+  }
+
+  const intPart = match[1] || '0';
+  const fraction = (match[2] || '').padEnd(3, '0');
+  let piasters = BigInt(intPart + fraction.slice(0, 2));
+  if (fraction[2] >= '5') {
+    piasters += 1n; // round half-up on the 3rd fractional digit
+  }
+
+  if (piasters > BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new ApiError(400, 'Converted piaster amount exceeds safe integer limits');
   }
 
-  // Normalize -0 (from inputs like -0 or "-0") to 0.
-  return piasters === 0 ? 0 : piasters;
+  return Number(piasters);
+}
+
+/**
+ * Renders a finite non-negative number as a plain decimal string without exponent notation.
+ *
+ * @param {number} value
+ * @returns {string}
+ */
+function toPlainDecimalString(value) {
+  const str = String(Object.is(value, -0) ? 0 : value);
+  if (!/e/i.test(str)) {
+    return str;
+  }
+  return value.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 20 });
 }
 
 /**

@@ -20,7 +20,6 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true,
       unique: true,
-      index: true,
     },
     email: {
       type: String,
@@ -49,10 +48,6 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ['OWNER', 'ADMIN'],
       default: 'OWNER',
-    },
-    refreshTokenHash: {
-      type: String,
-      select: false,
     },
     lastSyncedCatalogVersion: {
       type: Number,

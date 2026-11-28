@@ -1,19 +1,100 @@
 import { ApiError } from '../../shared/utils/ApiError.js';
 import { escapeRegex, normalizeBarcodes } from '../../shared/utils/product.js';
+import { Counter } from './counter.model.js';
 import { MasterProduct } from './masterProduct.model.js';
 
+export const CATALOG_VERSION_COUNTER_ID = 'catalogVersion';
+
 /**
- * Returns the next incremental catalogVersion across all master products.
+ * Reads the current highest catalogVersion without mutating the counter.
  *
  * @returns {Promise<number>}
  */
-export async function getNextCatalogVersion() {
+export async function getCurrentCatalogVersion() {
+  const counter = await Counter.findById(CATALOG_VERSION_COUNTER_ID).lean();
+  if (counter && typeof counter.seq === 'number') {
+    return counter.seq;
+  }
+
   const latest = await MasterProduct.findOne()
     .sort({ catalogVersion: -1 })
     .select('catalogVersion')
     .lean();
 
-  return (latest?.catalogVersion || 0) + 1;
+  return latest?.catalogVersion || 0;
+}
+
+/**
+ * Atomically reserves a contiguous block of `count` catalogVersion numbers using
+ * the Counter collection. On first use, initializes `seq` above any existing
+ * MasterProduct.catalogVersion so pre-existing Atlas data never collides.
+ *
+ * When `options.session` is provided, all reads/writes participate in that
+ * transaction so the version bump commits (or aborts) atomically with the caller.
+ *
+ * @param {number} [count=1]
+ * @param {{ session?: import('mongoose').ClientSession | null }} [options]
+ * @returns {Promise<{ startVersion: number, endVersion: number }>}
+ */
+export async function reserveCatalogVersions(count = 1, { session = null } = {}) {
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new Error('count must be a positive integer');
+  }
+
+  const sessionOpt = session ? { session } : {};
+
+  let counter = await Counter.findOneAndUpdate(
+    { _id: CATALOG_VERSION_COUNTER_ID },
+    { $inc: { seq: count } },
+    { new: true, ...sessionOpt }
+  );
+
+  if (!counter) {
+    const latestQuery = MasterProduct.findOne()
+      .sort({ catalogVersion: -1 })
+      .select('catalogVersion');
+    if (session) {
+      latestQuery.session(session);
+    }
+    const latest = await latestQuery.lean();
+    const baseline = latest?.catalogVersion || 0;
+
+    try {
+      await Counter.findOneAndUpdate(
+        { _id: CATALOG_VERSION_COUNTER_ID },
+        { $setOnInsert: { seq: baseline } },
+        { upsert: true, new: true, ...sessionOpt }
+      );
+    } catch (err) {
+      // Inside a transaction a failed write aborts it; let the caller's transaction retry.
+      if (err?.code !== 11000 || session) {
+        throw err;
+      }
+    }
+
+    counter = await Counter.findOneAndUpdate(
+      { _id: CATALOG_VERSION_COUNTER_ID },
+      { $inc: { seq: count } },
+      { upsert: true, new: true, ...sessionOpt }
+    );
+  }
+
+  const endVersion = counter.seq;
+  return {
+    startVersion: endVersion - count + 1,
+    endVersion,
+  };
+}
+
+/**
+ * Atomically allocates and returns the next incremental catalogVersion.
+ *
+ * @param {{ session?: import('mongoose').ClientSession | null }} [options]
+ * @returns {Promise<number>}
+ */
+export async function getNextCatalogVersion(options = {}) {
+  const { endVersion } = await reserveCatalogVersions(1, options);
+  return endVersion;
 }
 
 /**

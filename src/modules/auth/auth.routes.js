@@ -5,6 +5,7 @@ import * as authController from './auth.controller.js';
 import {
   googleLoginSchema,
   googleSignupSchema,
+  logoutSchema,
   phoneLoginSchema,
   refreshSchema,
   resetPasswordSchema,
@@ -17,7 +18,7 @@ router.post('/google/login', validate(googleLoginSchema), authController.googleL
 router.post('/login', validate(phoneLoginSchema), authController.phoneLogin);
 router.post('/refresh', validate(refreshSchema), authController.refresh);
 router.post('/reset-password', validate(resetPasswordSchema), authController.resetPassword);
-router.post('/logout', auth, authController.logout);
+router.post('/logout', auth, validate(logoutSchema), authController.logout);
 router.get('/me', auth, authController.getMe);
 
 export default router;

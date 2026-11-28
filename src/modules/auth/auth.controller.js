@@ -2,7 +2,9 @@ import { asyncHandler } from '../../shared/utils/asyncHandler.js';
 import * as authService from './auth.service.js';
 
 export const googleSignup = asyncHandler(async (req, res) => {
-  const result = await authService.signupWithGoogle(req.body);
+  const result = await authService.signupWithGoogle(req.body, {
+    userAgent: req.get('user-agent') || null,
+  });
   res.status(201).json({
     success: true,
     data: result,
@@ -11,7 +13,9 @@ export const googleSignup = asyncHandler(async (req, res) => {
 });
 
 export const googleLogin = asyncHandler(async (req, res) => {
-  const result = await authService.loginWithGoogle(req.body);
+  const result = await authService.loginWithGoogle(req.body, {
+    userAgent: req.get('user-agent') || null,
+  });
   res.status(200).json({
     success: true,
     data: result,
@@ -20,7 +24,9 @@ export const googleLogin = asyncHandler(async (req, res) => {
 });
 
 export const phoneLogin = asyncHandler(async (req, res) => {
-  const result = await authService.loginWithPhone(req.body);
+  const result = await authService.loginWithPhone(req.body, {
+    userAgent: req.get('user-agent') || null,
+  });
   res.status(200).json({
     success: true,
     data: result,
@@ -29,7 +35,9 @@ export const phoneLogin = asyncHandler(async (req, res) => {
 });
 
 export const refresh = asyncHandler(async (req, res) => {
-  const tokens = await authService.refreshTokens(req.body);
+  const tokens = await authService.refreshTokens(req.body, {
+    userAgent: req.get('user-agent') || null,
+  });
   res.status(200).json({
     success: true,
     data: tokens,
@@ -38,7 +46,9 @@ export const refresh = asyncHandler(async (req, res) => {
 });
 
 export const resetPassword = asyncHandler(async (req, res) => {
-  const result = await authService.resetPasswordWithGoogle(req.body);
+  const result = await authService.resetPasswordWithGoogle(req.body, {
+    userAgent: req.get('user-agent') || null,
+  });
   res.status(200).json({
     success: true,
     data: result,
@@ -47,7 +57,9 @@ export const resetPassword = asyncHandler(async (req, res) => {
 });
 
 export const logout = asyncHandler(async (req, res) => {
-  await authService.logout(req.user.id);
+  await authService.logout(req.user._id, {
+    refreshToken: req.body?.refreshToken,
+  });
   res.status(200).json({
     success: true,
     data: null,

@@ -1,13 +1,41 @@
-import jwt from 'jsonwebtoken';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import { env } from '../../config/env.js';
 import { User } from '../../modules/auth/user.model.js';
 import { ApiError } from '../utils/ApiError.js';
+import { verifyAccessToken } from '../utils/jwt.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+
 /**
- * Authenticates requests using a Bearer JWT access token and attaches req.user.
+ * Builds a user-keyed rate limiter so authenticated users do not share IP buckets.
+ *
+ * @param {{ windowMs?: number, limit?: number, skip?: (req: import('express').Request) => boolean }} [options]
+ * @returns {import('express-rate-limit').RateLimitRequestHandler}
  */
-export const auth = asyncHandler(async (req, _res, next) => {
+export function createUserRateLimiter(options = {}) {
+  return rateLimit({
+    windowMs: options.windowMs ?? FIFTEEN_MINUTES_MS,
+    limit: options.limit ?? 300,
+    keyGenerator: (req) =>
+      req.user?._id ? `user:${req.user._id.toString()}` : ipKeyGenerator(req.ip),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    skip: options.skip ?? (() => env.NODE_ENV === 'test'),
+    message: {
+      success: false,
+      message: 'Too many requests, please try again later.',
+    },
+  });
+}
+
+export const authenticatedUserLimiter = createUserRateLimiter();
+
+/**
+ * Authenticates requests using a Bearer JWT access token, attaches req.user,
+ * and applies the per-user rate limiter keyed by req.user._id.
+ */
+export const auth = asyncHandler(async (req, res, next) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     throw new ApiError(401, 'Authentication token is missing');
@@ -20,7 +48,7 @@ export const auth = asyncHandler(async (req, _res, next) => {
 
   let payload;
   try {
-    payload = jwt.verify(token, env.JWT_ACCESS_SECRET);
+    payload = verifyAccessToken(token);
   } catch {
     throw new ApiError(401, 'Invalid or expired access token');
   }
@@ -35,12 +63,13 @@ export const auth = asyncHandler(async (req, _res, next) => {
   }
 
   req.user = {
+    _id: user._id,
     id: user._id.toString(),
     role: user.role,
     storeName: user.storeName,
   };
 
-  next();
+  return authenticatedUserLimiter(req, res, next);
 });
 
 export default auth;

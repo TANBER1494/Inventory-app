@@ -1,10 +1,60 @@
 import { z } from 'zod';
 import { objectIdSchema, productUnitSchema } from '../../shared/utils/validation.js';
+import { NOTIFICATION_TYPES } from '../notifications/notification.model.js';
+
+const emptyStringToUndefined = (val) =>
+  typeof val === 'string' && val.trim() === '' ? undefined : val;
+
+const emptyStringToNull = (val) =>
+  typeof val === 'string' && val.trim() === '' ? null : val;
+
+const optionalHttpUrlSchema = z.preprocess(
+  emptyStringToNull,
+  z
+    .string()
+    .trim()
+    .max(1000, 'Action URL cannot exceed 1000 characters')
+    .refine((val) => {
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }, 'Action URL must be a valid http or https URL')
+    .nullable()
+    .optional()
+);
 
 export const listPendingReviewsSchema = {
   query: z.object({
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    storeId: z.preprocess(emptyStringToUndefined, objectIdSchema.optional()),
+  }),
+};
+
+export const listStoresSchema = {
+  query: z.object({
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    search: z.preprocess(
+      emptyStringToUndefined,
+      z.string().trim().max(120, 'Search query cannot exceed 120 characters').optional()
+    ),
+    role: z.preprocess(
+      emptyStringToUndefined,
+      z.enum(['OWNER', 'ADMIN', 'ALL']).default('OWNER')
+    ),
+  }),
+};
+
+export const updateStoreStatusSchema = {
+  params: z.object({
+    id: objectIdSchema,
+  }),
+  body: z.object({
+    isActive: z.boolean({ error: 'isActive must be a boolean' }),
   }),
 };
 
@@ -60,12 +110,24 @@ export const rejectReviewSchema = {
 
 export const broadcastUpdateSchema = {
   body: z.object({
-    title: z.string().trim().min(1, 'Notification title is required').default('Catalog Updated'),
+    type: z.enum(NOTIFICATION_TYPES).default('CATALOG_UPDATE'),
+    title: z
+      .string()
+      .trim()
+      .min(1, 'Notification title is required')
+      .max(200, 'Notification title cannot exceed 200 characters')
+      .default('Catalog Updated'),
     body: z
       .string()
       .trim()
       .min(1, 'Notification body is required')
+      .max(2000, 'Notification body cannot exceed 2000 characters')
       .default('New master catalog updates are available. Sync to get the latest products.'),
-    catalogVersion: z.coerce.number().int().positive().optional(),
+    catalogVersion: z.preprocess(
+      emptyStringToNull,
+      z.coerce.number().int().positive().nullable().optional()
+    ),
+    actionUrl: optionalHttpUrlSchema,
+    targetStoreId: z.preprocess(emptyStringToNull, objectIdSchema.nullable().optional()),
   }),
 };

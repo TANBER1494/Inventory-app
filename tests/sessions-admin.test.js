@@ -22,6 +22,7 @@ const { MasterProduct } = await import('../src/modules/catalog/masterProduct.mod
 const { StoreProduct } = await import('../src/modules/store/storeProduct.model.js');
 const { InventorySession } = await import('../src/modules/sessions/inventorySession.model.js');
 const { PendingReview } = await import('../src/modules/admin/pendingReview.model.js');
+const { Notification } = await import('../src/modules/notifications/notification.model.js');
 
 /**
  * Evaluates a subset of MongoDB query operators used across services.
@@ -135,11 +136,12 @@ function evalPipelineExpr(expr, doc) {
 /**
  * Builds a chainable Mongoose-like query wrapper over an array of documents.
  */
-function createQueryChain(recordsProvider, { single = false, toPlain = (d) => d } = {}) {
+function createQueryChain(recordsProvider, { single = false, toPlain = (d) => d, resolvePopulate = null } = {}) {
   let sortSpec = null;
   let skipCount = 0;
   let limitCount = null;
   let selectedFields = null;
+  let populateCalls = [];
 
   const applySelect = (item) => {
     if (!selectedFields || !item) return item;
@@ -188,6 +190,10 @@ function createQueryChain(recordsProvider, { single = false, toPlain = (d) => d 
       items = items.map(applySelect);
     }
 
+    if (populateCalls.length > 0 && typeof resolvePopulate === 'function') {
+      items = items.map((item) => resolvePopulate(item, populateCalls));
+    }
+
     return single ? (items[0] ?? null) : items;
   };
 
@@ -206,6 +212,10 @@ function createQueryChain(recordsProvider, { single = false, toPlain = (d) => d 
     },
     select(fields) {
       selectedFields = fields;
+      return chain;
+    },
+    populate(path, select) {
+      populateCalls.push({ path, select });
       return chain;
     },
     session() {
@@ -240,6 +250,7 @@ function createInMemoryDatabase() {
   let storeProducts = new Map();
   let inventorySessions = new Map();
   let pendingReviews = new Map();
+  let notifications = new Map();
 
   // Never depend on real Firebase credentials in .env during unit tests.
   mock.method(firebaseConfig, 'isFirebaseConfigured', () => false);
@@ -657,12 +668,57 @@ function createInMemoryDatabase() {
 
   // PendingReview mocks
   mock.method(PendingReview, 'find', (filter = {}) =>
-    createQueryChain(async () =>
-      [...pendingReviews.values()]
-        .filter((rec) => matchesFilter(rec, filter))
-        .map(wrapPendingReview)
+    createQueryChain(
+      async () =>
+        [...pendingReviews.values()]
+          .filter((rec) => matchesFilter(rec, filter))
+          .map(wrapPendingReview),
+      {
+        resolvePopulate(doc, populateCalls) {
+          for (const { path } of populateCalls) {
+            if (path === 'submittedByStores' && Array.isArray(doc.submittedByStores)) {
+              const plain = doc.toObject ? doc.toObject() : { ...doc };
+              plain.submittedByStores = plain.submittedByStores.map((id) => {
+                const u = users.get(String(id));
+                if (!u) return id;
+                return {
+                  _id: u._id,
+                  storeName: u.storeName,
+                  ...(u.name !== undefined ? { name: u.name } : {}),
+                  phone: u.phone,
+                  email: u.email,
+                };
+              });
+              return plain;
+            }
+          }
+          return doc;
+        },
+      }
     )
   );
+
+  // Notification mocks
+  mock.method(Notification.prototype, 'save', async function saveNotification() {
+    await this.validate();
+    const idStr = this._id.toString();
+    const stored = {
+      _id: this._id,
+      title: this.title,
+      body: this.body,
+      type: this.type,
+      catalogVersion: this.catalogVersion,
+      actionUrl: this.actionUrl,
+      targetScope: this.targetScope,
+      targetStoreId: this.targetStoreId,
+      readByStores: [...(this.readByStores || [])],
+      createdBy: this.createdBy,
+      createdAt: this.createdAt || new Date(),
+      updatedAt: new Date(),
+    };
+    notifications.set(idStr, stored);
+    return this;
+  });
   mock.method(PendingReview, 'findById', (id) =>
     createQueryChain(async () => {
       const rec = pendingReviews.get(id?.toString());

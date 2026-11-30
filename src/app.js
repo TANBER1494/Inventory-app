@@ -8,6 +8,7 @@ import { env } from './config/env.js';
 import authRoutes from './modules/auth/auth.routes.js';
 import adminRoutes from './modules/admin/admin.routes.js';
 import catalogRoutes from './modules/catalog/catalog.routes.js';
+import notificationsRoutes from './modules/notifications/notifications.routes.js';
 import sessionsRoutes from './modules/sessions/sessions.routes.js';
 import storeRoutes from './modules/store/store.routes.js';
 import { errorHandler } from './shared/middlewares/errorHandler.js';
@@ -125,6 +126,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/catalog', catalogRoutes);
 app.use('/api/store', storeRoutes);
 app.use('/api/sessions', sessionsRoutes);
+app.use('/api/notifications', notificationsRoutes);
 app.use('/api/admin', adminRoutes);
 
 app.use((req, _res, next) => {

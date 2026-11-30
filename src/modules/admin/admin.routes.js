@@ -7,12 +7,26 @@ import {
   approveReviewSchema,
   broadcastUpdateSchema,
   listPendingReviewsSchema,
+  listStoresSchema,
   rejectReviewSchema,
+  updateStoreStatusSchema,
 } from './admin.validation.js';
 
 const router = Router();
 
 router.use(auth, requireRole('ADMIN'));
+
+router.get(
+  '/stores',
+  validate(listStoresSchema),
+  adminController.listStores
+);
+
+router.patch(
+  '/stores/:id/status',
+  validate(updateStoreStatusSchema),
+  adminController.updateStoreStatus
+);
 
 router.get(
   '/pending-reviews',

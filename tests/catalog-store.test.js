@@ -180,6 +180,7 @@ function createInMemoryDatabase() {
   const counters = new Map();
   const masterProducts = new Map();
   const storeProducts = new Map();
+  const pendingReviews = new Map();
   const storeFindSelectCalls = [];
   let simulateBulkWriteDuplicateIndices = null;
 
@@ -492,6 +493,53 @@ function createInMemoryDatabase() {
     return wrapStoreProduct(this).save();
   });
 
+  mock.method(PendingReview, 'findOneAndUpdate', async (filter = {}, pipeline = [], options = {}) => {
+    const existing = Array.from(pendingReviews.values()).find((rec) => matchesFilter(rec, filter));
+    const base = existing || {
+      _id: new mongoose.Types.ObjectId(),
+      barcode: filter.barcode,
+      status: filter.status || 'PENDING',
+      unit: 'قطعة',
+      category: 'عام',
+      submittedByStores: [],
+      suggestedNames: [],
+      submissionCount: 0,
+      createdAt: new Date(),
+    };
+
+    const firstStage = Array.isArray(pipeline) ? pipeline[0]?.$set || {} : {};
+    const incomingStores = firstStage.submittedByStores?.$setUnion?.[1] || [];
+    const incomingNames = firstStage.suggestedNames?.$setUnion?.[1] || [];
+
+    const storeSet = new Map((base.submittedByStores || []).map((id) => [String(id), id]));
+    for (const id of incomingStores) {
+      storeSet.set(String(id), id);
+    }
+
+    const nameSet = new Set(base.suggestedNames || []);
+    for (const name of incomingNames) {
+      if (name) nameSet.add(name);
+    }
+
+    const updated = {
+      ...base,
+      barcode: firstStage.barcode ?? base.barcode,
+      status: firstStage.status ?? base.status,
+      unit: base.unit || firstStage.unit?.$ifNull?.[1] || 'قطعة',
+      category: base.category || firstStage.category?.$ifNull?.[1] || 'عام',
+      submittedByStores: Array.from(storeSet.values()),
+      suggestedNames: Array.from(nameSet),
+      submissionCount: storeSet.size,
+      updatedAt: new Date(),
+    };
+
+    if (options.upsert || existing) {
+      pendingReviews.set(updated._id.toString(), updated);
+    }
+
+    return updated;
+  });
+
   function seedUser({ role = 'OWNER', storeName = 'Test Store', email, phone }) {
     const id = new mongoose.Types.ObjectId();
     const record = {
@@ -517,6 +565,7 @@ function createInMemoryDatabase() {
     counters,
     masterProducts,
     storeProducts,
+    pendingReviews,
     storeFindSelectCalls,
     setSimulateBulkWriteDuplicateIndices(indices) {
       simulateBulkWriteDuplicateIndices = indices;

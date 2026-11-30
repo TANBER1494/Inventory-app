@@ -1,5 +1,7 @@
+import mongoose from 'mongoose';
 import { ApiError } from '../../shared/utils/ApiError.js';
 import { escapeRegex, normalizeBarcodes } from '../../shared/utils/product.js';
+import { upsertPendingReview } from '../admin/pendingReview.model.js';
 import { User } from '../auth/user.model.js';
 import { getCurrentCatalogVersion } from '../catalog/catalog.service.js';
 import { MasterProduct } from '../catalog/masterProduct.model.js';
@@ -276,11 +278,14 @@ export async function listStoreProducts(userId, query = {}) {
 
 /**
  * Creates a custom product in the authenticated user's store catalog.
+ * For non-ADMIN accounts, any added barcode not already in MasterProduct is
+ * automatically submitted to the Admin PendingReview queue.
  *
  * @param {string} userId
  * @param {{ name: string, category?: string, unit?: string, barcodes?: string[], costPricePiasters?: number, sellingPricePiasters?: number | null }} payload
+ * @param {{ userRole?: string | null }} [options]
  */
-export async function createStoreProduct(userId, payload) {
+export async function createStoreProduct(userId, payload, { userRole = null } = {}) {
   const barcodes = normalizeBarcodes(payload.barcodes);
   await assertNoStoreBarcodeConflict(userId, barcodes);
 
@@ -298,6 +303,37 @@ export async function createStoreProduct(userId, payload) {
   });
 
   await product.save();
+
+  if (barcodes.length > 0 && userRole !== 'ADMIN') {
+    const existingMasters = await MasterProduct.find({
+      barcodes: { $in: barcodes },
+    })
+      .select('barcodes')
+      .lean();
+
+    const knownMasterBarcodes = new Set();
+    for (const master of existingMasters) {
+      for (const barcode of master.barcodes || []) {
+        knownMasterBarcodes.add(barcode);
+      }
+    }
+
+    const storeObjectId = new mongoose.Types.ObjectId(userId);
+    for (const barcode of barcodes) {
+      if (knownMasterBarcodes.has(barcode)) {
+        continue;
+      }
+
+      await upsertPendingReview({
+        barcode,
+        suggestedName: product.name,
+        unit: product.unit,
+        category: product.category,
+        storeObjectId,
+      });
+    }
+  }
+
   return product;
 }
 

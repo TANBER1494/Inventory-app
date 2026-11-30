@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 import { ApiError } from '../../shared/utils/ApiError.js';
 import { normalizeBarcodes } from '../../shared/utils/product.js';
-import { PendingReview } from '../admin/pendingReview.model.js';
+import { PendingReview, upsertPendingReview } from '../admin/pendingReview.model.js';
 import { MasterProduct } from '../catalog/masterProduct.model.js';
 import { StoreProduct } from '../store/storeProduct.model.js';
 import { InventorySession } from './inventorySession.model.js';
@@ -38,67 +38,6 @@ async function assertNoStoreBarcodeConflict(storeId, barcodes, dbSession, exclud
   if (conflict) {
     throw new ApiError(409, 'One or more barcodes already exist in your store catalog');
   }
-}
-
-/**
- * Atomically upserts a PENDING review record for an unknown barcode using an
- * aggregation pipeline update so submissionCount always equals the exact number
- * of unique stores in submittedByStores.
- *
- * Duplicate-key (11000) races are NOT retried here: once a write fails inside a
- * transaction the dbSession is aborted, so the whole finalizeSession transaction
- * is retried instead (H2).
- *
- * @param {{
- *   barcode: string,
- *   suggestedName?: string,
- *   unit?: string,
- *   category?: string,
- *   storeObjectId: mongoose.Types.ObjectId,
- *   dbSession: import('mongoose').ClientSession,
- * }} params
- */
-async function upsertPendingReview({
-  barcode,
-  suggestedName,
-  unit,
-  category,
-  storeObjectId,
-  dbSession,
-}) {
-  const filter = { barcode, status: 'PENDING' };
-  const pipeline = [
-    {
-      $set: {
-        barcode,
-        status: 'PENDING',
-        unit: { $ifNull: ['$unit', unit || 'قطعة'] },
-        category: { $ifNull: ['$category', category || 'عام'] },
-        submittedByStores: {
-          $setUnion: [{ $ifNull: ['$submittedByStores', []] }, [storeObjectId]],
-        },
-        suggestedNames: {
-          $setUnion: [
-            { $ifNull: ['$suggestedNames', []] },
-            suggestedName ? [suggestedName] : [],
-          ],
-        },
-      },
-    },
-    {
-      $set: {
-        submissionCount: { $size: '$submittedByStores' },
-      },
-    },
-  ];
-  const options = {
-    upsert: true,
-    new: true,
-    session: dbSession,
-    updatePipeline: true,
-  };
-
-  return PendingReview.findOneAndUpdate(filter, pipeline, options);
 }
 
 /**

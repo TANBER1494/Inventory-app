@@ -11,6 +11,28 @@ export const listPendingReviews = asyncHandler(async (req, res) => {
   });
 });
 
+export const listStores = asyncHandler(async (req, res) => {
+  const result = await adminService.listStores(req.query);
+
+  res.status(200).json({
+    success: true,
+    data: result,
+    message: 'Stores fetched successfully',
+  });
+});
+
+export const updateStoreStatus = asyncHandler(async (req, res) => {
+  const store = await adminService.updateStoreStatus(req.params.id, req.body, req.user._id);
+
+  res.status(200).json({
+    success: true,
+    data: store,
+    message: store.isActive
+      ? 'Store account activated successfully'
+      : 'Store account suspended successfully',
+  });
+});
+
 export const approvePendingReview = asyncHandler(async (req, res) => {
   const result = await adminService.approvePendingReview(req.params.id, req.body, req.user._id);
 
@@ -32,13 +54,13 @@ export const rejectPendingReview = asyncHandler(async (req, res) => {
 });
 
 export const broadcastCatalogUpdate = asyncHandler(async (req, res) => {
-  const result = await adminService.broadcastCatalogUpdate(req.body);
+  const result = await adminService.broadcastCatalogUpdate(req.body, req.user._id);
 
   res.status(200).json({
     success: true,
     data: result,
     message: result.simulated
-      ? 'Catalog update broadcast simulated (Firebase credentials not configured)'
-      : 'Catalog update broadcast sent successfully',
+      ? 'Broadcast saved and FCM push simulated (Firebase credentials not configured)'
+      : 'Broadcast saved and push notification sent successfully',
   });
 });

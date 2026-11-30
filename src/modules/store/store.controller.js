@@ -20,7 +20,9 @@ export const listStoreProducts = asyncHandler(async (req, res) => {
 });
 
 export const createStoreProduct = asyncHandler(async (req, res) => {
-  const product = await storeService.createStoreProduct(req.user.id, req.body);
+  const product = await storeService.createStoreProduct(req.user.id, req.body, {
+    userRole: req.user.role,
+  });
   res.status(201).json({
     success: true,
     data: product,

@@ -155,6 +155,67 @@ const inventorySessionSchema = new mongoose.Schema(
         message: 'totalExpectedProfitPiasters must be null or a safe integer',
       },
     },
+    cashInDrawerPiasters: {
+      type: Number,
+      default: 0,
+      validate: {
+        validator: isNonNegativeInteger,
+        message: 'cashInDrawerPiasters must be a non-negative integer',
+      },
+    },
+    receivablesPiasters: {
+      type: Number,
+      default: 0,
+      validate: {
+        validator: isNonNegativeInteger,
+        message: 'receivablesPiasters must be a non-negative integer',
+      },
+    },
+    payablesPiasters: {
+      type: Number,
+      default: 0,
+      validate: {
+        validator: isNonNegativeInteger,
+        message: 'payablesPiasters must be a non-negative integer',
+      },
+    },
+    openingCapitalPiasters: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (value) => value === null || isNonNegativeInteger(value),
+        message: 'openingCapitalPiasters must be null or a non-negative integer',
+      },
+    },
+    netCurrentCapitalPiasters: {
+      type: Number,
+      default() {
+        if (typeof this.totalCostPiasters !== 'number') {
+          return 0;
+        }
+        return (
+          this.totalCostPiasters +
+          (this.cashInDrawerPiasters ?? 0) +
+          (this.receivablesPiasters ?? 0) -
+          (this.payablesPiasters ?? 0)
+        );
+      },
+      validate: {
+        // Signed: can be negative when payables exceed total assets.
+        validator: (value) => typeof value === 'number' && Number.isSafeInteger(value),
+        message: 'netCurrentCapitalPiasters must be a safe integer',
+      },
+    },
+    netProfitOrLossPiasters: {
+      type: Number,
+      default: null,
+      validate: {
+        // Signed: negative values record a net capital loss relative to openingCapitalPiasters.
+        validator: (value) =>
+          value === null || (typeof value === 'number' && Number.isSafeInteger(value)),
+        message: 'netProfitOrLossPiasters must be null or a safe integer',
+      },
+    },
   },
   {
     timestamps: true,

@@ -334,6 +334,81 @@ function buildSessionSnapshot(rawItems, tempIdToProduct, productsById) {
   };
 }
 
+/**
+ * Computes frozen financial reconciliation and net capital fields in integer piasters.
+ * All defaults are backward-compatible when omitted by older clients.
+ *
+ * @param {number} totalCostPiasters
+ * @param {{
+ *   cashInDrawerPiasters?: number,
+ *   receivablesPiasters?: number,
+ *   payablesPiasters?: number,
+ *   openingCapitalPiasters?: number | null,
+ * }} payload
+ */
+function buildFinancialReconciliation(totalCostPiasters, payload = {}) {
+  const cashInDrawerPiasters = payload.cashInDrawerPiasters ?? 0;
+  const receivablesPiasters = payload.receivablesPiasters ?? 0;
+  const payablesPiasters = payload.payablesPiasters ?? 0;
+  const openingCapitalPiasters =
+    payload.openingCapitalPiasters === undefined ? null : payload.openingCapitalPiasters;
+
+  for (const [name, value] of [
+    ['cashInDrawerPiasters', cashInDrawerPiasters],
+    ['receivablesPiasters', receivablesPiasters],
+    ['payablesPiasters', payablesPiasters],
+  ]) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new ApiError(400, `${name} must be a non-negative integer`);
+    }
+  }
+
+  if (
+    openingCapitalPiasters !== null &&
+    (typeof openingCapitalPiasters !== 'number' ||
+      !Number.isSafeInteger(openingCapitalPiasters) ||
+      openingCapitalPiasters < 0)
+  ) {
+    throw new ApiError(400, 'openingCapitalPiasters must be null or a non-negative integer');
+  }
+
+  const netCurrentCapitalBigInt =
+    BigInt(totalCostPiasters) +
+    BigInt(cashInDrawerPiasters) +
+    BigInt(receivablesPiasters) -
+    BigInt(payablesPiasters);
+
+  if (
+    netCurrentCapitalBigInt > BigInt(Number.MAX_SAFE_INTEGER) ||
+    netCurrentCapitalBigInt < BigInt(Number.MIN_SAFE_INTEGER)
+  ) {
+    throw new ApiError(400, 'Session net current capital exceeds safe integer limits');
+  }
+
+  const netCurrentCapitalPiasters = Number(netCurrentCapitalBigInt);
+
+  let netProfitOrLossPiasters = null;
+  if (openingCapitalPiasters !== null) {
+    const netProfitOrLossBigInt = netCurrentCapitalBigInt - BigInt(openingCapitalPiasters);
+    if (
+      netProfitOrLossBigInt > BigInt(Number.MAX_SAFE_INTEGER) ||
+      netProfitOrLossBigInt < BigInt(Number.MIN_SAFE_INTEGER)
+    ) {
+      throw new ApiError(400, 'Session net profit or loss exceeds safe integer limits');
+    }
+    netProfitOrLossPiasters = Number(netProfitOrLossBigInt);
+  }
+
+  return {
+    cashInDrawerPiasters,
+    receivablesPiasters,
+    payablesPiasters,
+    openingCapitalPiasters,
+    netCurrentCapitalPiasters,
+    netProfitOrLossPiasters,
+  };
+}
+
 const MAX_FINALIZE_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 25;
 const RETRY_JITTER_MS = 50;
@@ -455,6 +530,7 @@ async function runFinalizeTransaction(userId, payload) {
 
       // 3. Freeze snapshot + totals from DB documents only (B3, H6).
       const snapshot = buildSessionSnapshot(payload.items, tempIdToProduct, productsById);
+      const financials = buildFinancialReconciliation(snapshot.totalCostPiasters, payload);
 
       const sessionDoc = new InventorySession({
         sessionUuid: payload.sessionUuid,
@@ -464,6 +540,7 @@ async function runFinalizeTransaction(userId, payload) {
         startedAt: payload.startedAt,
         completedAt: new Date(),
         ...snapshot,
+        ...financials,
       });
 
       await sessionDoc.save({ session: dbSession });

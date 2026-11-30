@@ -412,6 +412,12 @@ function createInMemoryDatabase() {
         totalItemsCount: doc.totalItemsCount,
         totalCostPiasters: doc.totalCostPiasters,
         totalExpectedProfitPiasters: doc.totalExpectedProfitPiasters,
+        cashInDrawerPiasters: doc.cashInDrawerPiasters,
+        receivablesPiasters: doc.receivablesPiasters,
+        payablesPiasters: doc.payablesPiasters,
+        openingCapitalPiasters: doc.openingCapitalPiasters,
+        netCurrentCapitalPiasters: doc.netCurrentCapitalPiasters,
+        netProfitOrLossPiasters: doc.netProfitOrLossPiasters,
         createdAt: raw.createdAt || new Date(),
         updatedAt: new Date(),
       });
@@ -639,6 +645,12 @@ function createInMemoryDatabase() {
       totalItemsCount: this.totalItemsCount,
       totalCostPiasters: this.totalCostPiasters,
       totalExpectedProfitPiasters: this.totalExpectedProfitPiasters,
+      cashInDrawerPiasters: this.cashInDrawerPiasters,
+      receivablesPiasters: this.receivablesPiasters,
+      payablesPiasters: this.payablesPiasters,
+      openingCapitalPiasters: this.openingCapitalPiasters,
+      netCurrentCapitalPiasters: this.netCurrentCapitalPiasters,
+      netProfitOrLossPiasters: this.netProfitOrLossPiasters,
       createdAt: new Date(),
     }).save();
   });
@@ -1772,6 +1784,161 @@ describe('Sessions & Admin Modules', () => {
     );
     assert.equal(longRes.status, 400);
     assert.equal(db.pendingReviews.get(longReasonId.toString()).status, 'PENDING');
+
+    await server.close();
+    server = null;
+  });
+
+  it('computes and returns financial reconciliation & net capital fields with backward compatibility and idempotency', async () => {
+    db = createInMemoryDatabase();
+    server = await startTestServer();
+
+    const store = db.seedUser({ role: 'STORE' });
+    const prod = db.seedStoreProduct({
+      storeId: store._id,
+      name: 'سكر أبيض',
+      costPricePiasters: 1000,
+      sellingPricePiasters: 1200,
+    });
+    const token = signAccessToken(store);
+
+    const post = (body) =>
+      fetch(`${server.baseUrl}/api/sessions/finalize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+
+    // 1. Legacy payload (no financial fields) -> 201 with backward-compatible defaults
+    const legacyRes = await post({
+      sessionUuid: 'fin-legacy-uuid',
+      name: 'جرد قديم',
+      startedAt: '2026-11-28T08:00:00.000Z',
+      items: [{ storeProductId: prod._id.toString(), quantity: 3 }], // totalCost = 3000
+    });
+    const legacyBody = await legacyRes.json();
+    assert.equal(legacyRes.status, 201);
+    assert.equal(legacyBody.data.totalCostPiasters, 3000);
+    assert.equal(legacyBody.data.totalExpectedProfitPiasters, 600);
+    assert.equal(legacyBody.data.cashInDrawerPiasters, 0);
+    assert.equal(legacyBody.data.receivablesPiasters, 0);
+    assert.equal(legacyBody.data.payablesPiasters, 0);
+    assert.equal(legacyBody.data.openingCapitalPiasters, null);
+    assert.equal(legacyBody.data.netCurrentCapitalPiasters, 3000);
+    assert.equal(legacyBody.data.netProfitOrLossPiasters, null);
+
+    // 2. Full financial reconciliation payload (profit case) + tampered computed fields ignored
+    const profitPayload = {
+      sessionUuid: 'fin-profit-uuid',
+      name: 'جرد ربح',
+      startedAt: '2026-11-28T09:00:00.000Z',
+      items: [{ storeProductId: prod._id.toString(), quantity: 10 }], // totalCost = 10000
+      cashInDrawerPiasters: 2500,
+      receivablesPiasters: 1500,
+      payablesPiasters: 3000,
+      openingCapitalPiasters: 9000,
+      // Tampered values must be stripped by Zod and recomputed server-side
+      netCurrentCapitalPiasters: 999999,
+      netProfitOrLossPiasters: 999999,
+    };
+    const profitRes = await post(profitPayload);
+    const profitBody = await profitRes.json();
+    assert.equal(profitRes.status, 201);
+    assert.equal(profitBody.data.totalCostPiasters, 10000);
+    assert.equal(profitBody.data.cashInDrawerPiasters, 2500);
+    assert.equal(profitBody.data.receivablesPiasters, 1500);
+    assert.equal(profitBody.data.payablesPiasters, 3000);
+    assert.equal(profitBody.data.openingCapitalPiasters, 9000);
+    // 10000 + 2500 + 1500 - 3000 = 11000
+    assert.equal(profitBody.data.netCurrentCapitalPiasters, 11000);
+    // 11000 - 9000 = 2000
+    assert.equal(profitBody.data.netProfitOrLossPiasters, 2000);
+
+    // Idempotent replay returns 200 with exact persisted financial fields
+    const replayRes = await post(profitPayload);
+    const replayBody = await replayRes.json();
+    assert.equal(replayRes.status, 200);
+    assert.equal(replayBody.data._id, profitBody.data._id);
+    assert.equal(replayBody.data.netCurrentCapitalPiasters, 11000);
+    assert.equal(replayBody.data.netProfitOrLossPiasters, 2000);
+
+    // 3. Negative netCurrentCapitalPiasters (debts exceed assets) & negative netProfitOrLossPiasters
+    const debtRes = await post({
+      sessionUuid: 'fin-debt-uuid',
+      name: 'جرد مديونية',
+      startedAt: '2026-11-28T10:00:00.000Z',
+      items: [{ storeProductId: prod._id.toString(), quantity: 2 }], // totalCost = 2000
+      cashInDrawerPiasters: 500,
+      receivablesPiasters: 0,
+      payablesPiasters: 6000,
+      openingCapitalPiasters: 1000,
+    });
+    const debtBody = await debtRes.json();
+    assert.equal(debtRes.status, 201);
+    // 2000 + 500 + 0 - 6000 = -3500
+    assert.equal(debtBody.data.netCurrentCapitalPiasters, -3500);
+    // -3500 - 1000 = -4500
+    assert.equal(debtBody.data.netProfitOrLossPiasters, -4500);
+
+    // 4. openingCapitalPiasters = 0 is treated as a valid number (not null)
+    const zeroOpeningRes = await post({
+      sessionUuid: 'fin-zero-opening-uuid',
+      name: 'جرد رأس مال صفر',
+      startedAt: '2026-11-28T11:00:00.000Z',
+      items: [{ storeProductId: prod._id.toString(), quantity: 1 }], // totalCost = 1000
+      openingCapitalPiasters: 0,
+    });
+    const zeroOpeningBody = await zeroOpeningRes.json();
+    assert.equal(zeroOpeningRes.status, 201);
+    assert.equal(zeroOpeningBody.data.openingCapitalPiasters, 0);
+    assert.equal(zeroOpeningBody.data.netCurrentCapitalPiasters, 1000);
+    assert.equal(zeroOpeningBody.data.netProfitOrLossPiasters, 1000);
+
+    // 5. Verify GET /api/sessions and GET /api/sessions/:id return all financial fields
+    const listRes = await fetch(`${server.baseUrl}/api/sessions?page=1&limit=10`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const listBody = await listRes.json();
+    assert.equal(listRes.status, 200);
+    const listedProfit = listBody.data.items.find((s) => s.sessionUuid === 'fin-profit-uuid');
+    assert.ok(listedProfit);
+    assert.equal('items' in listedProfit, false);
+    assert.equal(listedProfit.cashInDrawerPiasters, 2500);
+    assert.equal(listedProfit.receivablesPiasters, 1500);
+    assert.equal(listedProfit.payablesPiasters, 3000);
+    assert.equal(listedProfit.openingCapitalPiasters, 9000);
+    assert.equal(listedProfit.netCurrentCapitalPiasters, 11000);
+    assert.equal(listedProfit.netProfitOrLossPiasters, 2000);
+
+    const detailRes = await fetch(`${server.baseUrl}/api/sessions/${debtBody.data._id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const detailBody = await detailRes.json();
+    assert.equal(detailRes.status, 200);
+    assert.equal(detailBody.data.cashInDrawerPiasters, 500);
+    assert.equal(detailBody.data.receivablesPiasters, 0);
+    assert.equal(detailBody.data.payablesPiasters, 6000);
+    assert.equal(detailBody.data.openingCapitalPiasters, 1000);
+    assert.equal(detailBody.data.netCurrentCapitalPiasters, -3500);
+    assert.equal(detailBody.data.netProfitOrLossPiasters, -4500);
+
+    // 6. Validation rejects negative numbers, floats, and null for non-nullable fields
+    for (const badFields of [
+      { cashInDrawerPiasters: -100 },
+      { receivablesPiasters: 10.5 },
+      { payablesPiasters: null },
+      { openingCapitalPiasters: -1 },
+      { openingCapitalPiasters: 12.34 },
+    ]) {
+      const badRes = await post({
+        sessionUuid: `fin-bad-${Math.random()}`,
+        name: 'جرد خاطئ',
+        startedAt: '2026-11-28T12:00:00.000Z',
+        items: [{ storeProductId: prod._id.toString(), quantity: 1 }],
+        ...badFields,
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for ${JSON.stringify(badFields)}`);
+    }
 
     await server.close();
     server = null;

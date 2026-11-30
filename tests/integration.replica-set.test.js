@@ -304,6 +304,88 @@ describe('Real MongoDB Replica Set Integration Tests (L8)', () => {
     assert.equal(persistedProduct.sellingPricePiasters, 1500);
     assert.equal(persistedSession.totalCostPiasters, 5000);
     assert.equal(persistedSession.totalExpectedProfitPiasters, -1250);
+    assert.equal(persistedSession.cashInDrawerPiasters, 0);
+    assert.equal(persistedSession.receivablesPiasters, 0);
+    assert.equal(persistedSession.payablesPiasters, 0);
+    assert.equal(persistedSession.openingCapitalPiasters, null);
+    assert.equal(persistedSession.netCurrentCapitalPiasters, 5000);
+    assert.equal(persistedSession.netProfitOrLossPiasters, null);
+  });
+
+  it('persists financial reconciliation and signed net capital fields in MongoDB and hydrates legacy sessions cleanly', async () => {
+    const store = await createStoreUser();
+    const product = await StoreProduct.create({
+      storeId: store._id,
+      masterProductId: null,
+      name: 'زيت عباد الشمس',
+      category: 'زيوت',
+      unit: 'لتر',
+      barcodes: ['6221000003001'],
+      costPricePiasters: 1000,
+      sellingPricePiasters: 1300,
+      isDeleted: false,
+    });
+
+    const { session, created } = await finalizeSession(store._id.toString(), {
+      sessionUuid: crypto.randomUUID(),
+      name: 'جرد تسوية مالية',
+      startedAt: new Date('2026-11-29T02:00:00.000Z'),
+      items: [{ storeProductId: product._id.toString(), quantity: 4 }], // totalCost = 4000
+      cashInDrawerPiasters: 1500,
+      receivablesPiasters: 500,
+      payablesPiasters: 8000,
+      openingCapitalPiasters: 1000,
+    });
+
+    assert.equal(created, true);
+    assert.equal(session.netCurrentCapitalPiasters, -2000); // 4000 + 1500 + 500 - 8000
+    assert.equal(session.netProfitOrLossPiasters, -3000); // -2000 - 1000
+
+    const persisted = await InventorySession.findById(session._id).lean();
+    assert.equal(persisted.cashInDrawerPiasters, 1500);
+    assert.equal(persisted.receivablesPiasters, 500);
+    assert.equal(persisted.payablesPiasters, 8000);
+    assert.equal(persisted.openingCapitalPiasters, 1000);
+    assert.equal(persisted.netCurrentCapitalPiasters, -2000);
+    assert.equal(persisted.netProfitOrLossPiasters, -3000);
+
+    // Insert a legacy session directly in MongoDB without the new financial fields
+    const legacyId = new mongoose.Types.ObjectId();
+    await InventorySession.collection.insertOne({
+      _id: legacyId,
+      sessionUuid: crypto.randomUUID(),
+      storeId: store._id,
+      name: 'جرد قديم قبل التحديث',
+      status: 'COMPLETED',
+      startedAt: new Date('2026-11-20T00:00:00.000Z'),
+      completedAt: new Date('2026-11-20T01:00:00.000Z'),
+      items: [
+        {
+          storeProductId: product._id,
+          name: product.name,
+          category: product.category,
+          unit: product.unit,
+          barcodes: product.barcodes,
+          quantity: 3,
+          costPricePiasters: 1000,
+          sellingPricePiasters: 1300,
+          lineTotalCostPiasters: 3000,
+        },
+      ],
+      totalItemsCount: 1,
+      totalCostPiasters: 3000,
+      totalExpectedProfitPiasters: 900,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const hydratedLegacy = await InventorySession.findById(legacyId);
+    assert.equal(hydratedLegacy.cashInDrawerPiasters, 0);
+    assert.equal(hydratedLegacy.receivablesPiasters, 0);
+    assert.equal(hydratedLegacy.payablesPiasters, 0);
+    assert.equal(hydratedLegacy.openingCapitalPiasters, null);
+    assert.equal(hydratedLegacy.netCurrentCapitalPiasters, 3000);
+    assert.equal(hydratedLegacy.netProfitOrLossPiasters, null);
   });
 
   it('rolls back MasterProduct, Counter, and PendingReview atomically when approvePendingReview fails mid-transaction', async () => {

@@ -7,6 +7,12 @@ const piasterSchema = z
   .min(0, 'Price cannot be negative')
   .refine(Number.isSafeInteger, 'Price exceeds safe integer limits');
 
+const reconciliationPiasterSchema = z
+  .number({ error: 'Amount in piasters must be a number' })
+  .int('Amount in piasters must be an integer')
+  .min(0, 'Amount cannot be negative')
+  .refine(Number.isSafeInteger, 'Amount exceeds safe integer limits');
+
 const quantitySchema = z
   .number({ error: 'Quantity must be a number' })
   .finite('Quantity must be finite')
@@ -106,6 +112,10 @@ export const finalizeSessionSchema = {
       })
       .optional()
       .default({ priceUpdates: [], newProducts: [], linkedBarcodes: [] }),
+    cashInDrawerPiasters: reconciliationPiasterSchema.optional().default(0),
+    receivablesPiasters: reconciliationPiasterSchema.optional().default(0),
+    payablesPiasters: reconciliationPiasterSchema.optional().default(0),
+    openingCapitalPiasters: reconciliationPiasterSchema.nullable().optional().default(null),
   }),
 };
 

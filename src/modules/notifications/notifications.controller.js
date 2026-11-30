@@ -2,7 +2,9 @@ import { asyncHandler } from '../../shared/utils/asyncHandler.js';
 import * as notificationsService from './notifications.service.js';
 
 export const listNotifications = asyncHandler(async (req, res) => {
-  const result = await notificationsService.listUserNotifications(req.user.id, req.query);
+  const result = await notificationsService.listUserNotifications(req.user.id, req.query, {
+    userRole: req.user.role,
+  });
 
   res.status(200).json({
     success: true,
@@ -14,7 +16,8 @@ export const listNotifications = asyncHandler(async (req, res) => {
 export const markAsRead = asyncHandler(async (req, res) => {
   const notification = await notificationsService.markNotificationAsRead(
     req.user.id,
-    req.params.id
+    req.params.id,
+    { userRole: req.user.role }
   );
 
   res.status(200).json({
@@ -25,7 +28,9 @@ export const markAsRead = asyncHandler(async (req, res) => {
 });
 
 export const markAllAsRead = asyncHandler(async (req, res) => {
-  const result = await notificationsService.markAllNotificationsAsRead(req.user.id);
+  const result = await notificationsService.markAllNotificationsAsRead(req.user.id, {
+    userRole: req.user.role,
+  });
 
   res.status(200).json({
     success: true,

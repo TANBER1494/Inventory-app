@@ -1,6 +1,13 @@
 import mongoose from 'mongoose';
 
-export const NOTIFICATION_TYPES = ['CATALOG_UPDATE', 'APP_UPDATE', 'GENERAL'];
+export const NOTIFICATION_TYPES = [
+  'CATALOG_UPDATE',
+  'APP_UPDATE',
+  'GENERAL',
+  'STORE_SYNCED',
+  'SUBSCRIPTION_ALERT',
+  'ACCOUNT_ACTIVATION',
+];
 export const NOTIFICATION_TARGET_SCOPES = ['ALL_STORES', 'SINGLE_STORE'];
 
 /**

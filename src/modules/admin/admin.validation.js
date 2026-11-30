@@ -90,6 +90,15 @@ export const approveReviewSchema = {
     }),
 };
 
+export const bulkApproveReviewsSchema = {
+  body: z.object({
+    reviewIds: z
+      .array(objectIdSchema)
+      .min(1, 'At least one reviewId is required')
+      .max(200, 'Cannot bulk approve more than 200 reviews at once'),
+  }),
+};
+
 export const rejectReviewSchema = {
   params: z.object({
     id: objectIdSchema,

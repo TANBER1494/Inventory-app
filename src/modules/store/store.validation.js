@@ -130,6 +130,15 @@ export const storeProductIdParamSchema = {
   }),
 };
 
+export const syncMasterCatalogSchema = {
+  body: z
+    .object({
+      selectedMasterProductIds: z.array(objectIdSchema).optional(),
+    })
+    .optional()
+    .default({}),
+};
+
 export const listStoreProductsSchema = {
   query: z.object({
     search: z.string().trim().min(1).max(100).optional(),

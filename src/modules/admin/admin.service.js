@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { env } from '../../config/env.js';
 import firebaseConfig from '../../config/firebase.js';
 import { ApiError } from '../../shared/utils/ApiError.js';
-import { escapeRegex } from '../../shared/utils/product.js';
+import { escapeRegex, normalizeBarcodes } from '../../shared/utils/product.js';
 import { RefreshSession } from '../auth/refreshSession.model.js';
 import { User } from '../auth/user.model.js';
 import { getCurrentCatalogVersion, getNextCatalogVersion } from '../catalog/catalog.service.js';
@@ -10,9 +10,114 @@ import { MasterProduct } from '../catalog/masterProduct.model.js';
 import { Notification } from '../notifications/notification.model.js';
 import { InventorySession } from '../sessions/inventorySession.model.js';
 import { StoreProduct } from '../store/storeProduct.model.js';
-import { PendingReview } from './pendingReview.model.js';
+import { PendingReview, upsertPendingReview } from './pendingReview.model.js';
 
 const CATALOG_UPDATES_TOPIC = 'catalog_updates';
+
+/**
+ * Automatically backfills active unlinked StoreProducts (isDeleted: false,
+ * masterProductId: null, non-empty barcodes) belonging to OWNER stores whose
+ * barcode does not yet exist in MasterProduct into PendingReview (status: 'PENDING').
+ *
+ * Skips barcodes that were previously REJECTED or already recorded for that store
+ * in an active PENDING review so repeated admin list calls remain idempotent and fast.
+ */
+export async function backfillPendingReviewsFromUnlinkedStoreProducts() {
+  const ownerUsers = await User.find({ role: 'OWNER' }).select('_id').lean();
+  if (ownerUsers.length === 0) {
+    return;
+  }
+
+  const ownerIds = ownerUsers.map((u) => u._id);
+
+  const unlinkedProducts = await StoreProduct.find({
+    storeId: { $in: ownerIds },
+    isDeleted: false,
+    masterProductId: null,
+    'barcodes.0': { $exists: true },
+  })
+    .select('storeId name category unit barcodes')
+    .lean();
+
+  if (unlinkedProducts.length === 0) {
+    return;
+  }
+
+  const candidateBarcodeSet = new Set();
+  for (const product of unlinkedProducts) {
+    for (const barcode of normalizeBarcodes(product.barcodes)) {
+      candidateBarcodeSet.add(barcode);
+    }
+  }
+
+  if (candidateBarcodeSet.size === 0) {
+    return;
+  }
+
+  const candidateBarcodes = Array.from(candidateBarcodeSet);
+
+  const [existingMasters, existingReviews] = await Promise.all([
+    MasterProduct.find({ barcodes: { $in: candidateBarcodes } })
+      .select('barcodes')
+      .lean(),
+    PendingReview.find({
+      barcode: { $in: candidateBarcodes },
+      status: { $in: ['PENDING', 'REJECTED'] },
+    })
+      .select('barcode status submittedByStores')
+      .lean(),
+  ]);
+
+  const masterBarcodeSet = new Set();
+  for (const master of existingMasters) {
+    for (const barcode of master.barcodes || []) {
+      masterBarcodeSet.add(barcode);
+    }
+  }
+
+  const rejectedBarcodeSet = new Set();
+  const pendingStoresByBarcode = new Map();
+
+  for (const review of existingReviews) {
+    if (review.status === 'REJECTED') {
+      rejectedBarcodeSet.add(review.barcode);
+    } else if (review.status === 'PENDING') {
+      const storeSet = pendingStoresByBarcode.get(review.barcode) || new Set();
+      for (const storeId of review.submittedByStores || []) {
+        storeSet.add(String(storeId));
+      }
+      pendingStoresByBarcode.set(review.barcode, storeSet);
+    }
+  }
+
+  for (const product of unlinkedProducts) {
+    const storeIdStr = String(product.storeId);
+    for (const barcode of normalizeBarcodes(product.barcodes)) {
+      if (masterBarcodeSet.has(barcode) || rejectedBarcodeSet.has(barcode)) {
+        continue;
+      }
+
+      const existingStores = pendingStoresByBarcode.get(barcode);
+      if (existingStores && existingStores.has(storeIdStr)) {
+        continue;
+      }
+
+      await upsertPendingReview({
+        barcode,
+        suggestedName: product.name,
+        unit: product.unit,
+        category: product.category,
+        storeObjectId: product.storeId,
+      });
+
+      if (!pendingStoresByBarcode.has(barcode)) {
+        pendingStoresByBarcode.set(barcode, new Set([storeIdStr]));
+      } else {
+        pendingStoresByBarcode.get(barcode).add(storeIdStr);
+      }
+    }
+  }
+}
 
 /**
  * Lists PENDING barcode reviews ordered by popularity (submissionCount DESC)
@@ -22,6 +127,8 @@ const CATALOG_UPDATES_TOPIC = 'catalog_updates';
  * @param {{ page?: number, limit?: number, storeId?: string }} query
  */
 export async function listPendingReviews(query = {}) {
+  await backfillPendingReviewsFromUnlinkedStoreProducts();
+
   const page = query.page ?? 1;
   const limit = query.limit ?? 50;
   const filter = { status: 'PENDING' };
@@ -57,6 +164,8 @@ export async function listPendingReviews(query = {}) {
  * @param {{ page?: number, limit?: number, search?: string, role?: 'OWNER' | 'ADMIN' | 'ALL' }} [query]
  */
 export async function listStores(query = {}) {
+  await backfillPendingReviewsFromUnlinkedStoreProducts();
+
   const page = query.page ?? 1;
   const limit = query.limit ?? 20;
   const role = query.role ?? 'OWNER';
@@ -267,6 +376,142 @@ export async function approvePendingReview(reviewId, payload, reviewerId) {
       await review.save({ session: dbSession });
 
       result = { review, masterProduct };
+    });
+  } catch (err) {
+    throw mapConcurrentReviewError(err);
+  } finally {
+    await dbSession.endSession();
+  }
+
+  return result;
+}
+
+/**
+ * Bulk-approves all valid PENDING barcode reviews from the provided reviewIds inside
+ * a single MongoDB transaction, creating a MasterProduct for each and incrementing
+ * catalogVersion once for the entire batch.
+ *
+ * @param {string[]} reviewIds
+ * @param {import('mongoose').Types.ObjectId | string} reviewerId
+ */
+export async function bulkApprovePendingReviews(reviewIds, reviewerId) {
+  const uniqueReviewIds = Array.from(new Set(reviewIds.map(String)));
+  const dbSession = await mongoose.startSession();
+  let result;
+
+  try {
+    await dbSession.withTransaction(async () => {
+      result = null;
+
+      const foundReviews = await PendingReview.find({
+        _id: { $in: uniqueReviewIds },
+      }).session(dbSession);
+
+      const reviewById = new Map(foundReviews.map((review) => [review._id.toString(), review]));
+      const validPendingReviews = [];
+      const skipped = [];
+
+      for (const id of uniqueReviewIds) {
+        const review = reviewById.get(id);
+        if (!review) {
+          skipped.push({ reviewId: id, reason: 'Pending review not found' });
+          continue;
+        }
+        if (review.status !== 'PENDING') {
+          skipped.push({
+            reviewId: id,
+            reason: `Review has already been ${review.status.toLowerCase()}`,
+          });
+          continue;
+        }
+        validPendingReviews.push(review);
+      }
+
+      const candidateBarcodes = Array.from(new Set(validPendingReviews.map((r) => r.barcode)));
+      const existingMasters =
+        candidateBarcodes.length > 0
+          ? await MasterProduct.find({ barcodes: { $in: candidateBarcodes } })
+              .session(dbSession)
+              .select('barcodes')
+              .lean()
+          : [];
+
+      const existingMasterBarcodes = new Set();
+      for (const master of existingMasters) {
+        for (const barcode of master.barcodes || []) {
+          existingMasterBarcodes.add(barcode);
+        }
+      }
+
+      const seenBatchBarcodes = new Set();
+      const reviewsToApprove = [];
+
+      for (const review of validPendingReviews) {
+        if (existingMasterBarcodes.has(review.barcode) || seenBatchBarcodes.has(review.barcode)) {
+          skipped.push({
+            reviewId: review._id.toString(),
+            reason: 'Barcode already exists in the master catalog',
+          });
+          continue;
+        }
+        seenBatchBarcodes.add(review.barcode);
+        reviewsToApprove.push(review);
+      }
+
+      if (reviewsToApprove.length === 0) {
+        const currentVersion = await getCurrentCatalogVersion();
+        result = {
+          approvedCount: 0,
+          skippedCount: skipped.length,
+          catalogVersion: currentVersion,
+          reviews: [],
+          masterProducts: [],
+          skipped,
+        };
+        return;
+      }
+
+      // Increment catalogVersion once for the entire bulk-approved batch.
+      const catalogVersion = await getNextCatalogVersion({ session: dbSession });
+      const reviewedAt = new Date();
+      const createdMasterProducts = [];
+      const approvedReviews = [];
+
+      for (const review of reviewsToApprove) {
+        const productName =
+          review.suggestedNames?.find((n) => typeof n === 'string' && n.trim().length > 0)?.trim() ||
+          review.barcode;
+
+        const masterProduct = new MasterProduct({
+          name: productName,
+          category: review.category || 'عام',
+          unit: review.unit || 'قطعة',
+          barcodes: [review.barcode],
+          catalogVersion,
+          isActive: true,
+        });
+        await masterProduct.save({ session: dbSession });
+
+        review.status = 'APPROVED';
+        review.resolvedMasterProductId = masterProduct._id;
+        review.reviewedBy = reviewerId ?? null;
+        review.reviewedAt = reviewedAt;
+        review.rejectionReason = null;
+        review.$where = { status: 'PENDING' };
+        await review.save({ session: dbSession });
+
+        createdMasterProducts.push(masterProduct);
+        approvedReviews.push(review);
+      }
+
+      result = {
+        approvedCount: approvedReviews.length,
+        skippedCount: skipped.length,
+        catalogVersion,
+        reviews: approvedReviews,
+        masterProducts: createdMasterProducts,
+        skipped,
+      };
     });
   } catch (err) {
     throw mapConcurrentReviewError(err);

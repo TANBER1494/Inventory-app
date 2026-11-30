@@ -521,6 +521,13 @@ function createInMemoryDatabase() {
       return rec ? [wrapUser(rec)] : [];
     }, { single: true })
   );
+  mock.method(User, 'find', (filter = {}) =>
+    createQueryChain(async () =>
+      [...users.values()]
+        .filter((rec) => matchesFilter(rec, filter))
+        .map(wrapUser)
+    )
+  );
 
   // Counter mocks
   mock.method(Counter, 'findById', (id) =>

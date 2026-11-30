@@ -418,9 +418,10 @@ describe('Admin Stores Directory, Store-Attributed Pending Reviews & Persistent 
         lastSyncedCatalogVersion: 2,
       });
 
-      // Seed active + soft-deleted products, sessions, and pending/resolved reviews for storeA
+      // Seed active + soft-deleted products (linked to master catalog), sessions, and pending/resolved reviews for storeA
       const prod1 = await StoreProduct.create({
         storeId: storeA.user._id,
+        masterProductId: new mongoose.Types.ObjectId(),
         name: 'لبن 1 لتر',
         barcodes: ['622000111'],
         costPricePiasters: 3000,
@@ -428,6 +429,7 @@ describe('Admin Stores Directory, Store-Attributed Pending Reviews & Persistent 
       });
       await StoreProduct.create({
         storeId: storeA.user._id,
+        masterProductId: new mongoose.Types.ObjectId(),
         name: 'منتج ثاني',
         barcodes: ['622000222'],
         costPricePiasters: 1500,
@@ -774,6 +776,556 @@ describe('Admin Stores Directory, Store-Attributed Pending Reviews & Persistent 
         { token: admin.token }
       );
       assert.equal(invalidStoreIdRes.status, 400);
+    });
+  });
+
+  describe('Pending Reviews Backfill & Bulk Approve (/api/admin/pending-reviews)', () => {
+    it('backfills unlinked OWNER StoreProducts on GET /api/admin/pending-reviews and GET /api/admin/stores while skipping masters, rejected, deleted, loose, linked, and ADMIN products', async () => {
+      const admin = await createUser({
+        role: 'ADMIN',
+        email: 'backfill-admin@inventory.eg',
+        storeName: 'الإدارة',
+      });
+      const storeA = await createUser({ role: 'OWNER', storeName: 'سوبر ماركت الأقصى' });
+      const storeB = await createUser({ role: 'OWNER', storeName: 'بقالة التوحيد' });
+
+      const knownMaster = await MasterProduct.create({
+        name: 'منتج ماستر معروف',
+        category: 'بقالة',
+        unit: 'قطعة',
+        barcodes: ['622100100100'],
+        catalogVersion: 1,
+        isActive: true,
+      });
+
+      // Previously rejected barcode must NOT be resurrected by backfill
+      await PendingReview.create({
+        barcode: '622999888777',
+        suggestedNames: ['باركود مرفوض سابقاً'],
+        submittedByStores: [storeA.user._id],
+        submissionCount: 1,
+        status: 'REJECTED',
+      });
+
+      // Directly seed legacy StoreProducts bypassing POST /api/store/products
+      await StoreProduct.create([
+        // 1. Eligible unlinked product in storeA (shared barcode with storeB + unique barcode)
+        {
+          storeId: storeA.user._id,
+          masterProductId: null,
+          name: 'شيبسي جبنة 10 جم',
+          category: 'سناكس',
+          unit: 'علبة',
+          barcodes: ['622444000001', '622444000002'],
+          costPricePiasters: 500,
+          isDeleted: false,
+        },
+        // 2. Eligible unlinked product in storeB sharing 622444000001
+        {
+          storeId: storeB.user._id,
+          masterProductId: null,
+          name: 'شيبسي عائلي',
+          category: 'سناكس',
+          unit: 'علبة',
+          barcodes: ['622444000001'],
+          costPricePiasters: 550,
+          isDeleted: false,
+        },
+        // 3. Unlinked product whose barcode already exists in MasterProduct -> skip
+        {
+          storeId: storeA.user._id,
+          masterProductId: null,
+          name: 'نسخة محلية لماستر',
+          barcodes: ['622100100100'],
+          costPricePiasters: 1000,
+          isDeleted: false,
+        },
+        // 4. Unlinked product whose barcode was already REJECTED -> skip
+        {
+          storeId: storeA.user._id,
+          masterProductId: null,
+          name: 'باركود مرفوض',
+          barcodes: ['622999888777'],
+          costPricePiasters: 200,
+          isDeleted: false,
+        },
+        // 5. Linked product (masterProductId != null) -> skip
+        {
+          storeId: storeA.user._id,
+          masterProductId: knownMaster._id,
+          name: 'منتج مربوط',
+          barcodes: ['622444000099'],
+          costPricePiasters: 900,
+          isDeleted: false,
+        },
+        // 6. Soft-deleted product -> skip
+        {
+          storeId: storeA.user._id,
+          masterProductId: null,
+          name: 'منتج محذوف',
+          barcodes: ['622444000088'],
+          costPricePiasters: 400,
+          isDeleted: true,
+        },
+        // 7. Loose product (empty barcodes) -> skip
+        {
+          storeId: storeA.user._id,
+          masterProductId: null,
+          name: 'سكر سايب',
+          barcodes: [],
+          costPricePiasters: 2500,
+          isDeleted: false,
+        },
+        // 8. ADMIN-owned unlinked product -> skip
+        {
+          storeId: admin.user._id,
+          masterProductId: null,
+          name: 'منتج أدمن',
+          barcodes: ['622444000077'],
+          costPricePiasters: 100,
+          isDeleted: false,
+        },
+      ]);
+
+      // Calling GET /api/admin/stores first triggers automatic backfill and updates pendingReviewsCount
+      const storesRes = await requestJson(baseUrl, 'GET', '/api/admin/stores?role=OWNER', {
+        token: admin.token,
+      });
+      assert.equal(storesRes.status, 200);
+      const storeARow = storesRes.body.data.items.find((s) => s._id === storeA.user._id.toString());
+      const storeBRow = storesRes.body.data.items.find((s) => s._id === storeB.user._id.toString());
+      assert.equal(storeARow.pendingReviewsCount, 2); // 622444000001 and 622444000002
+      assert.equal(storeBRow.pendingReviewsCount, 1); // 622444000001
+
+      // Add another legacy unlinked product after GET /api/admin/stores to also verify backfill on GET /api/admin/pending-reviews
+      await StoreProduct.create({
+        storeId: storeB.user._id,
+        masterProductId: null,
+        name: 'عصير مانجو قديم',
+        category: 'مشروبات',
+        unit: 'علبة',
+        barcodes: ['622444000003'],
+        costPricePiasters: 700,
+        isDeleted: false,
+      });
+
+      const pendingRes = await requestJson(baseUrl, 'GET', '/api/admin/pending-reviews', {
+        token: admin.token,
+      });
+      assert.equal(pendingRes.status, 200);
+      assert.equal(pendingRes.body.data.pagination.total, 3);
+
+      const barcodes = pendingRes.body.data.items.map((r) => r.barcode);
+      assert.equal(barcodes[0], '622444000001');
+      assert.equal(pendingRes.body.data.items[0].submissionCount, 2);
+      assert.deepEqual(
+        barcodes.slice(1).sort(),
+        ['622444000002', '622444000003']
+      );
+
+      // Verify skipped barcodes did NOT become PENDING reviews
+      const skippedPending = await PendingReview.find({
+        status: 'PENDING',
+        barcode: {
+          $in: ['622100100100', '622999888777', '622444000099', '622444000088', '622444000077'],
+        },
+      }).lean();
+      assert.equal(skippedPending.length, 0);
+    });
+
+    it('bulk-approves selected pending reviews inside a single transaction, increments catalogVersion once, and rolls back on failure', async () => {
+      const admin = await createUser({
+        role: 'ADMIN',
+        email: 'bulk-admin@inventory.eg',
+        storeName: 'الإدارة',
+      });
+      const owner = await createUser({ role: 'OWNER', storeName: 'متجر السلام' });
+
+      await Counter.create({ _id: CATALOG_VERSION_COUNTER_ID, seq: 10 });
+
+      const [r1, r2, rRejected] = await PendingReview.create([
+        {
+          barcode: '622666000001',
+          suggestedNames: ['مكرونة الملكة 400 جم'],
+          category: 'بقالة',
+          unit: 'علبة',
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622666000002',
+          suggestedNames: ['صلصة هاينز 300 جم'],
+          category: 'بقالة',
+          unit: 'علبة',
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622666000003',
+          suggestedNames: ['منتج مرفوض'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'REJECTED',
+        },
+      ]);
+
+      // OWNER is forbidden (403)
+      const forbidden = await requestJson(baseUrl, 'POST', '/api/admin/pending-reviews/bulk-approve', {
+        token: owner.token,
+        body: { reviewIds: [r1._id.toString()] },
+      });
+      assert.equal(forbidden.status, 403);
+
+      // Empty reviewIds rejected with 400
+      const emptyReq = await requestJson(baseUrl, 'POST', '/api/admin/pending-reviews/bulk-approve', {
+        token: admin.token,
+        body: { reviewIds: [] },
+      });
+      assert.equal(emptyReq.status, 400);
+
+      // Simulate mid-transaction failure on second review save -> entire batch + counter rolls back
+      let saveCalls = 0;
+      const origReviewSave = PendingReview.prototype.save;
+      const failSecondSave = mock.method(PendingReview.prototype, 'save', async function (...args) {
+        saveCalls += 1;
+        if (saveCalls === 2) {
+          throw new Error('Simulated bulk approve mid-tx failure');
+        }
+        return origReviewSave.apply(this, args);
+      });
+
+      const failedBulk = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-approve',
+        {
+          token: admin.token,
+          body: { reviewIds: [r1._id.toString(), r2._id.toString()] },
+        }
+      );
+      failSecondSave.mock.restore();
+      assert.equal(failedBulk.status, 500);
+
+      // Verify full atomic rollback
+      assert.equal(await MasterProduct.countDocuments({}), 0);
+      assert.equal((await Counter.findById(CATALOG_VERSION_COUNTER_ID).lean()).seq, 10);
+      assert.equal((await PendingReview.findById(r1._id).lean()).status, 'PENDING');
+      assert.equal((await PendingReview.findById(r2._id).lean()).status, 'PENDING');
+
+      // Now run bulk-approve with r1, r2, already-rejected rRejected, and a missing ID
+      const missingId = new mongoose.Types.ObjectId().toString();
+      const bulkRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-approve',
+        {
+          token: admin.token,
+          body: {
+            reviewIds: [
+              r1._id.toString(),
+              r2._id.toString(),
+              rRejected._id.toString(),
+              missingId,
+            ],
+          },
+        }
+      );
+      assert.equal(bulkRes.status, 200);
+      assert.equal(bulkRes.body.data.approvedCount, 2);
+      assert.equal(bulkRes.body.data.skippedCount, 2);
+      assert.equal(bulkRes.body.data.catalogVersion, 11); // Incremented ONCE from 10 to 11
+      assert.equal(bulkRes.body.data.masterProducts.length, 2);
+      assert.ok(bulkRes.body.data.masterProducts.every((m) => m.catalogVersion === 11));
+
+      const counterAfter = await Counter.findById(CATALOG_VERSION_COUNTER_ID).lean();
+      assert.equal(counterAfter.seq, 11);
+
+      const [updatedR1, updatedR2] = await Promise.all([
+        PendingReview.findById(r1._id).lean(),
+        PendingReview.findById(r2._id).lean(),
+      ]);
+      assert.equal(updatedR1.status, 'APPROVED');
+      assert.equal(updatedR2.status, 'APPROVED');
+      assert.equal(String(updatedR1.reviewedBy), admin.user._id.toString());
+      assert.equal(String(updatedR2.reviewedBy), admin.user._id.toString());
+      assert.ok(updatedR1.resolvedMasterProductId);
+      assert.ok(updatedR2.resolvedMasterProductId);
+    });
+  });
+
+  describe('Catalog Sync Preview, Selective Sync & Admin Sync Notifications', () => {
+    it('previews unlinked/new active MasterProducts without mutation, supports selective sync (including empty []), preserves store prices on link, and notifies active ADMINs', async () => {
+      const admin1 = await createUser({
+        role: 'ADMIN',
+        email: 'sync-admin-1@inventory.eg',
+        storeName: 'الأدمن الأول',
+        isActive: true,
+      });
+      const admin2 = await createUser({
+        role: 'ADMIN',
+        email: 'sync-admin-2@inventory.eg',
+        storeName: 'الأدمن الثاني',
+        isActive: true,
+      });
+      const inactiveAdmin = await createUser({
+        role: 'ADMIN',
+        email: 'sync-admin-inactive@inventory.eg',
+        storeName: 'أدمن غير نشط',
+        isActive: false,
+      });
+      const storeA = await createUser({
+        role: 'OWNER',
+        storeName: 'سوبر ماركت الفجر',
+        lastSyncedCatalogVersion: 0,
+      });
+
+      // Seed an ALL_STORES broadcast so we can verify ADMIN GET /api/notifications excludes it
+      await Notification.create({
+        title: 'إعلان لكل المتاجر',
+        body: 'متاح للمتاجر فقط',
+        type: 'CATALOG_UPDATE',
+        catalogVersion: 1,
+        targetScope: 'ALL_STORES',
+        targetStoreId: null,
+        createdBy: admin1.user._id,
+      });
+
+      // Seed master catalog products (3 active + 1 inactive)
+      await Counter.create({ _id: CATALOG_VERSION_COUNTER_ID, seq: 4 });
+      const [m1, m2, m3] = await MasterProduct.create([
+        {
+          name: 'لبن جهينة 1 لتر',
+          category: 'ألبان',
+          unit: 'لتر',
+          barcodes: ['6227001001'],
+          catalogVersion: 1,
+          isActive: true,
+        },
+        {
+          name: 'شاي العروسة 250 جم',
+          category: 'بقالة',
+          unit: 'علبة',
+          barcodes: ['6227002001', '6227002002'],
+          catalogVersion: 2,
+          isActive: true,
+        },
+        {
+          name: 'زيت ذرة عافية 1 لتر',
+          category: 'زيوت',
+          unit: 'لتر',
+          barcodes: ['6227003001'],
+          catalogVersion: 3,
+          isActive: true,
+        },
+        {
+          name: 'منتج موقوف',
+          category: 'عام',
+          unit: 'قطعة',
+          barcodes: ['6227004001'],
+          catalogVersion: 4,
+          isActive: false,
+        },
+      ]);
+
+      // StoreA already has a local unlinked product sharing barcode '6227002001' with custom prices
+      const localTea = await StoreProduct.create({
+        storeId: storeA.user._id,
+        masterProductId: null,
+        name: 'شاي العروسة - سعر المحل',
+        category: 'مشروبات ساخنة',
+        unit: 'علبة',
+        barcodes: ['6227002001'],
+        costPricePiasters: 4200,
+        sellingPricePiasters: 4800,
+        isDeleted: false,
+      });
+
+      // 1. GET /api/store/sync-master/preview returns all 3 active master products without mutating DB
+      const preview1 = await requestJson(baseUrl, 'GET', '/api/store/sync-master/preview', {
+        token: storeA.token,
+      });
+      assert.equal(preview1.status, 200);
+      assert.equal(preview1.body.data.currentStoreVersion, 0);
+      assert.equal(preview1.body.data.latestCatalogVersion, 4);
+      assert.equal(preview1.body.data.items.length, 3);
+      assert.deepEqual(
+        preview1.body.data.items.map((p) => p._id).sort(),
+        [m1._id.toString(), m2._id.toString(), m3._id.toString()].sort()
+      );
+      // Verify no mutation occurred
+      assert.equal(await StoreProduct.countDocuments({ storeId: storeA.user._id }), 1);
+      assert.equal((await User.findById(storeA.user._id).lean()).lastSyncedCatalogVersion, 0);
+
+      // Stub live FCM messaging to verify admin topic pushes
+      const sentFcmMessages = [];
+      mock.method(firebaseConfig, 'isFirebaseConfigured', () => true);
+      mock.method(firebaseConfig, 'getFirebaseMessaging', () => ({
+        send: async (msg) => {
+          sentFcmMessages.push(msg);
+          return `projects/test/messages/${sentFcmMessages.length}`;
+        },
+      }));
+
+      // 2. Selective sync selecting ONLY m1 (new insert) and m2 (link to existing localTea without overwriting prices)
+      const syncSelective = await requestJson(baseUrl, 'POST', '/api/store/sync-master', {
+        token: storeA.token,
+        body: {
+          selectedMasterProductIds: [m1._id.toString(), m2._id.toString()],
+        },
+      });
+      assert.equal(syncSelective.status, 200);
+      assert.equal(syncSelective.body.data.summary.addedCount, 1); // m1 inserted
+      assert.equal(syncSelective.body.data.summary.updatedBarcodesCount, 1); // 6227002002 appended to localTea
+      assert.equal(syncSelective.body.data.summary.catalogVersion, 4);
+
+      // Store version updated to latestCatalogVersion (4)
+      assert.equal((await User.findById(storeA.user._id).lean()).lastSyncedCatalogVersion, 4);
+
+      // Verify localTea was linked to m2 WITHOUT overwriting custom name or prices, and gained barcode 6227002002
+      const updatedLocalTea = await StoreProduct.findById(localTea._id).lean();
+      assert.equal(String(updatedLocalTea.masterProductId), m2._id.toString());
+      assert.equal(updatedLocalTea.name, 'شاي العروسة - سعر المحل');
+      assert.equal(updatedLocalTea.costPricePiasters, 4200);
+      assert.equal(updatedLocalTea.sellingPricePiasters, 4800);
+      assert.deepEqual(updatedLocalTea.barcodes.sort(), ['6227002001', '6227002002']);
+
+      // Verify m3 was NOT inserted
+      const m3Store = await StoreProduct.findOne({
+        storeId: storeA.user._id,
+        masterProductId: m3._id,
+      }).lean();
+      assert.equal(m3Store, null);
+
+      // 3. Verify STORE_SYNCED notifications & FCM pushes were created ONLY for active ADMINs (admin1 & admin2)
+      assert.equal(sentFcmMessages.length, 2);
+      const sentTopics = sentFcmMessages.map((m) => m.topic).sort();
+      assert.deepEqual(
+        sentTopics,
+        [`store_${admin1.user._id.toString()}`, `store_${admin2.user._id.toString()}`].sort()
+      );
+      assert.equal(sentFcmMessages[0].notification.title, 'مزامنة كتالوج جديدة');
+      assert.equal(
+        sentFcmMessages[0].notification.body,
+        'قام متجر سوبر ماركت الفجر بمزامنة الكتالوج (نسخة #4)'
+      );
+      assert.equal(sentFcmMessages[0].data.type, 'STORE_SYNCED');
+
+      // Inactive admin did NOT receive a notification
+      const inactiveAdminNotifs = await Notification.find({
+        targetStoreId: inactiveAdmin.user._id,
+      }).lean();
+      assert.equal(inactiveAdminNotifs.length, 0);
+
+      // 4. GET /api/notifications for ADMIN returns ONLY admin's SINGLE_STORE notifications (NOT ALL_STORES broadcast)
+      const admin1NotifsRes = await requestJson(baseUrl, 'GET', '/api/notifications', {
+        token: admin1.token,
+      });
+      assert.equal(admin1NotifsRes.status, 200);
+      assert.equal(admin1NotifsRes.body.data.unreadCount, 1);
+      assert.equal(admin1NotifsRes.body.data.items.length, 1);
+      assert.equal(admin1NotifsRes.body.data.items[0].type, 'STORE_SYNCED');
+      assert.equal(admin1NotifsRes.body.data.items[0].targetScope, 'SINGLE_STORE');
+      assert.equal(admin1NotifsRes.body.data.items[0].targetStoreId, admin1.user._id.toString());
+      assert.equal(admin1NotifsRes.body.data.items[0].title, 'مزامنة كتالوج جديدة');
+      assert.equal(
+        admin1NotifsRes.body.data.items[0].body,
+        'قام متجر سوبر ماركت الفجر بمزامنة الكتالوج (نسخة #4)'
+      );
+
+      // StoreA calling GET /api/notifications still sees ALL_STORES broadcast and NOT admin1's STORE_SYNCED
+      const storeANotifsRes = await requestJson(baseUrl, 'GET', '/api/notifications', {
+        token: storeA.token,
+      });
+      assert.equal(storeANotifsRes.status, 200);
+      assert.equal(storeANotifsRes.body.data.items.length, 1);
+      assert.equal(storeANotifsRes.body.data.items[0].type, 'CATALOG_UPDATE');
+
+      // 5. Subsequent full sync (no selectedMasterProductIds) does NOT force unselected m3 in because lastSyncedCatalogVersion == 4
+      const syncNoOp = await requestJson(baseUrl, 'POST', '/api/store/sync-master', {
+        token: storeA.token,
+      });
+      assert.equal(syncNoOp.status, 200);
+      assert.equal(syncNoOp.body.data.summary.addedCount, 0);
+      assert.equal(
+        await StoreProduct.findOne({ storeId: storeA.user._id, masterProductId: m3._id }).lean(),
+        null
+      );
+
+      // 6. Preview STILL shows m3 because m3 is not yet linked to storeA!
+      const preview2 = await requestJson(baseUrl, 'GET', '/api/store/sync-master/preview', {
+        token: storeA.token,
+      });
+      assert.equal(preview2.status, 200);
+      assert.equal(preview2.body.data.currentStoreVersion, 4);
+      assert.equal(preview2.body.data.latestCatalogVersion, 4);
+      assert.equal(preview2.body.data.items.length, 1);
+      assert.equal(preview2.body.data.items[0]._id, m3._id.toString());
+
+      // 7. Admin adds a new MasterProduct m5 (catalogVersion: 5) -> store calls selective sync with empty []
+      const m5Res = await requestJson(baseUrl, 'POST', '/api/catalog/master', {
+        token: admin1.token,
+        body: { name: 'نسكافيه كلاسيك', barcodes: ['6227005001'] },
+      });
+      assert.equal(m5Res.status, 201);
+      assert.equal(m5Res.body.data.catalogVersion, 5);
+
+      const syncEmpty = await requestJson(baseUrl, 'POST', '/api/store/sync-master', {
+        token: storeA.token,
+        body: { selectedMasterProductIds: [] },
+      });
+      assert.equal(syncEmpty.status, 200);
+      assert.equal(syncEmpty.body.data.summary.addedCount, 0);
+      assert.equal(syncEmpty.body.data.summary.catalogVersion, 5);
+      assert.equal((await User.findById(storeA.user._id).lean()).lastSyncedCatalogVersion, 5);
+      assert.equal(
+        await StoreProduct.findOne({ storeId: storeA.user._id, masterProductId: m5Res.body.data._id }).lean(),
+        null
+      );
+
+      // 8. Store explicitly selects m3 (even though m3.catalogVersion 3 <= lastSyncedCatalogVersion 5) -> m3 IS imported!
+      const syncSelectM3 = await requestJson(baseUrl, 'POST', '/api/store/sync-master', {
+        token: storeA.token,
+        body: { selectedMasterProductIds: [m3._id.toString()] },
+      });
+      assert.equal(syncSelectM3.status, 200);
+      assert.equal(syncSelectM3.body.data.summary.addedCount, 1);
+      assert.ok(
+        await StoreProduct.findOne({ storeId: storeA.user._id, masterProductId: m3._id }).lean()
+      );
+
+      // 9. ADMIN calling POST /api/store/sync-master does NOT trigger STORE_SYNCED notifications
+      const notifCountBeforeAdminSync = await Notification.countDocuments({ type: 'STORE_SYNCED' });
+      const adminSyncRes = await requestJson(baseUrl, 'POST', '/api/store/sync-master', {
+        token: admin1.token,
+        body: { selectedMasterProductIds: [] },
+      });
+      assert.equal(adminSyncRes.status, 200);
+      assert.equal(
+        await Notification.countDocuments({ type: 'STORE_SYNCED' }),
+        notifCountBeforeAdminSync
+      );
+
+      // 10. Future-ready Notification.type enum values persist cleanly (SUBSCRIPTION_ALERT & ACCOUNT_ACTIVATION)
+      const subAlert = await Notification.create({
+        title: 'تنبيه اشتراك',
+        body: 'ينتهي اشتراكك قريباً',
+        type: 'SUBSCRIPTION_ALERT',
+        targetScope: 'SINGLE_STORE',
+        targetStoreId: storeA.user._id,
+        createdBy: admin1.user._id,
+      });
+      const activationAlert = await Notification.create({
+        title: 'تفعيل الحساب',
+        body: 'تم تفعيل حساب متجرك بنجاح',
+        type: 'ACCOUNT_ACTIVATION',
+        targetScope: 'SINGLE_STORE',
+        targetStoreId: storeA.user._id,
+        createdBy: admin1.user._id,
+      });
+      assert.equal(subAlert.type, 'SUBSCRIPTION_ALERT');
+      assert.equal(activationAlert.type, 'ACCOUNT_ACTIVATION');
     });
   });
 });

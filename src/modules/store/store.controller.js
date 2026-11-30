@@ -1,8 +1,17 @@
 import { asyncHandler } from '../../shared/utils/asyncHandler.js';
 import * as storeService from './store.service.js';
 
+export const previewMasterCatalogSync = asyncHandler(async (req, res) => {
+  const result = await storeService.previewMasterCatalogSync(req.user.id);
+  res.status(200).json({
+    success: true,
+    data: result,
+    message: 'Master catalog sync preview fetched successfully',
+  });
+});
+
 export const syncMasterCatalog = asyncHandler(async (req, res) => {
-  const result = await storeService.syncMasterCatalog(req.user.id);
+  const result = await storeService.syncMasterCatalog(req.user.id, req.body);
   res.status(200).json({
     success: true,
     data: result,

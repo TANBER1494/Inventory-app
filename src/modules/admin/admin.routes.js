@@ -6,6 +6,7 @@ import * as adminController from './admin.controller.js';
 import {
   approveReviewSchema,
   broadcastUpdateSchema,
+  bulkApproveReviewsSchema,
   listPendingReviewsSchema,
   listStoresSchema,
   rejectReviewSchema,
@@ -32,6 +33,12 @@ router.get(
   '/pending-reviews',
   validate(listPendingReviewsSchema),
   adminController.listPendingReviews
+);
+
+router.post(
+  '/pending-reviews/bulk-approve',
+  validate(bulkApproveReviewsSchema),
+  adminController.bulkApprovePendingReviews
 );
 
 router.post(

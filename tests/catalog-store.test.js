@@ -13,9 +13,11 @@ process.env.ADMIN_EMAIL = 'admin@inventory.eg';
 
 const { default: app } = await import('../src/app.js');
 const { env } = await import('../src/config/env.js');
+const { default: firebaseConfig } = await import('../src/config/firebase.js');
 const { signAccessToken: signTestAccessToken } = await import('../src/shared/utils/jwt.js');
 const { PendingReview } = await import('../src/modules/admin/pendingReview.model.js');
 const { User } = await import('../src/modules/auth/user.model.js');
+const { Notification } = await import('../src/modules/notifications/notification.model.js');
 const { getNextCatalogVersion, reserveCatalogVersions } = await import(
   '../src/modules/catalog/catalog.service.js'
 );
@@ -181,8 +183,12 @@ function createInMemoryDatabase() {
   const masterProducts = new Map();
   const storeProducts = new Map();
   const pendingReviews = new Map();
+  const notifications = new Map();
   const storeFindSelectCalls = [];
   let simulateBulkWriteDuplicateIndices = null;
+
+  mock.method(firebaseConfig, 'isFirebaseConfigured', () => false);
+  mock.method(firebaseConfig, 'getFirebaseMessaging', () => null);
 
   function wrapUser(raw) {
     if (!raw) return null;
@@ -298,6 +304,34 @@ function createInMemoryDatabase() {
       return rec ? [wrapUser(rec)] : [];
     }, { single: true })
   );
+
+  mock.method(User, 'find', (filter = {}) =>
+    createQueryChain(async () =>
+      Array.from(users.values())
+        .filter((rec) => matchesFilter(rec, filter))
+        .map(wrapUser)
+    )
+  );
+
+  mock.method(Notification.prototype, 'save', async function saveNotification() {
+    await this.validate();
+    const idStr = this._id.toString();
+    notifications.set(idStr, {
+      _id: this._id,
+      title: this.title,
+      body: this.body,
+      type: this.type,
+      catalogVersion: this.catalogVersion,
+      actionUrl: this.actionUrl,
+      targetScope: this.targetScope,
+      targetStoreId: this.targetStoreId,
+      readByStores: [...(this.readByStores || [])],
+      createdBy: this.createdBy,
+      createdAt: this.createdAt || new Date(),
+      updatedAt: new Date(),
+    });
+    return this;
+  });
 
   mock.method(Counter, 'findById', (id) =>
     createQueryChain(async () => {

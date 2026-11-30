@@ -5,6 +5,7 @@ import { upsertPendingReview } from '../admin/pendingReview.model.js';
 import { User } from '../auth/user.model.js';
 import { getCurrentCatalogVersion } from '../catalog/catalog.service.js';
 import { MasterProduct } from '../catalog/masterProduct.model.js';
+import { notifyAdminsOnStoreSync } from '../notifications/notifications.service.js';
 import { StoreProduct } from './storeProduct.model.js';
 
 /**
@@ -37,27 +38,26 @@ async function assertNoStoreBarcodeConflict(storeId, barcodes, excludeId = null)
 }
 
 /**
- * Pulls incremental updates from MasterProduct into the authenticated user's store catalog
- * without overwriting merchant-customized names, categories, units, or prices.
+ * Previews active MasterProduct items that are either newer than the caller's
+ * lastSyncedCatalogVersion or not yet linked to any of the caller's StoreProducts,
+ * without mutating any StoreProduct or User documents.
  *
- * Soft-deleted store products linked to a masterProductId are skipped so deleted
- * catalog items never reappear on future syncs, while only active products occupy barcodes.
+ * Soft-deleted store products linked to a masterProductId are treated as already linked
+ * (and excluded) so deleted catalog items are not re-proposed for import.
  *
  * @param {string} userId
  */
-export async function syncMasterCatalog(userId) {
-  const user = await User.findById(userId);
+export async function previewMasterCatalogSync(userId) {
+  const user = await User.findById(userId).select('lastSyncedCatalogVersion').lean();
   if (!user) {
     throw new ApiError(404, 'User not found');
   }
 
-  const lastSyncedVersion = user.lastSyncedCatalogVersion || 0;
+  const currentStoreVersion = user.lastSyncedCatalogVersion || 0;
 
-  const [changedMasterProducts, currentCatalogVersion, storeProducts] = await Promise.all([
-    MasterProduct.find({
-      catalogVersion: { $gt: lastSyncedVersion },
-    })
-      .sort({ catalogVersion: 1, _id: 1 })
+  const [activeMasterProducts, currentCatalogVersion, storeProducts] = await Promise.all([
+    MasterProduct.find({ isActive: true })
+      .sort({ catalogVersion: -1, name: 1, _id: 1 })
       .lean(),
     getCurrentCatalogVersion(),
     StoreProduct.find({ storeId: user._id })
@@ -65,13 +65,139 @@ export async function syncMasterCatalog(userId) {
       .lean(),
   ]);
 
+  const storeByMasterId = new Map();
+  for (const storeProduct of storeProducts) {
+    if (storeProduct.masterProductId) {
+      const masterIdStr = storeProduct.masterProductId.toString();
+      const existing = storeByMasterId.get(masterIdStr);
+      if (!existing || (existing.isDeleted && !storeProduct.isDeleted)) {
+        storeByMasterId.set(masterIdStr, storeProduct);
+      }
+    }
+  }
+
+  let maxMasterVersion = 0;
+  const items = [];
+
+  for (const masterProduct of activeMasterProducts) {
+    if (masterProduct.catalogVersion > maxMasterVersion) {
+      maxMasterVersion = masterProduct.catalogVersion;
+    }
+
+    const masterIdStr = masterProduct._id.toString();
+    const linkedStoreProduct = storeByMasterId.get(masterIdStr);
+
+    if (linkedStoreProduct && linkedStoreProduct.isDeleted) {
+      continue;
+    }
+
+    const isLinked = Boolean(linkedStoreProduct);
+    const isNewVersion = masterProduct.catalogVersion > currentStoreVersion;
+
+    if (isNewVersion || !isLinked) {
+      items.push({
+        ...masterProduct,
+        isLinked,
+        isNewVersion,
+      });
+    }
+  }
+
+  const latestCatalogVersion = Math.max(
+    currentStoreVersion,
+    currentCatalogVersion,
+    maxMasterVersion
+  );
+
+  return {
+    items,
+    totalCount: items.length,
+    latestCatalogVersion,
+    currentStoreVersion,
+  };
+}
+
+/**
+ * Pulls incremental updates from MasterProduct into the authenticated user's store catalog
+ * without overwriting merchant-customized names, categories, units, or prices.
+ *
+ * When `payload.selectedMasterProductIds` is omitted, keeps full incremental hydration behavior.
+ * When `payload.selectedMasterProductIds` is provided (even empty `[]`), only upserts/links
+ * active MasterProducts whose `_id` is in `selectedMasterProductIds` (never overwriting
+ * existing store prices), while still advancing `user.lastSyncedCatalogVersion` to
+ * `latestCatalogVersion` so unselected items are not forced in on future syncs.
+ *
+ * Soft-deleted store products linked to a masterProductId are skipped so deleted
+ * catalog items never reappear on future syncs, while only active products occupy barcodes.
+ *
+ * Whenever an OWNER store completes sync, notifies all active ADMIN users.
+ *
+ * @param {string} userId
+ * @param {{ selectedMasterProductIds?: string[] }} [payload]
+ */
+export async function syncMasterCatalog(userId, payload = {}) {
+  const user = await User.findById(userId);
+  if (!user) {
+    throw new ApiError(404, 'User not found');
+  }
+
+  const lastSyncedVersion = user.lastSyncedCatalogVersion || 0;
+  const isSelectiveSync = Array.isArray(payload?.selectedMasterProductIds);
+  const uniqueSelectedIds = isSelectiveSync
+    ? Array.from(new Set(payload.selectedMasterProductIds.map(String)))
+    : [];
+
+  let changedMasterProducts;
+  let deactivatedMasterDocs = [];
+  let currentCatalogVersion;
+  let storeProducts;
+
+  if (isSelectiveSync) {
+    [changedMasterProducts, deactivatedMasterDocs, currentCatalogVersion, storeProducts] =
+      await Promise.all([
+        uniqueSelectedIds.length > 0
+          ? MasterProduct.find({
+              _id: { $in: uniqueSelectedIds },
+            })
+              .sort({ catalogVersion: 1, _id: 1 })
+              .lean()
+          : Promise.resolve([]),
+        MasterProduct.find({
+          catalogVersion: { $gt: lastSyncedVersion },
+          isActive: false,
+        })
+          .select('_id catalogVersion')
+          .lean(),
+        getCurrentCatalogVersion(),
+        StoreProduct.find({ storeId: user._id })
+          .select('_id masterProductId barcodes isDeleted')
+          .lean(),
+      ]);
+  } else {
+    [changedMasterProducts, currentCatalogVersion, storeProducts] = await Promise.all([
+      MasterProduct.find({
+        catalogVersion: { $gt: lastSyncedVersion },
+      })
+        .sort({ catalogVersion: 1, _id: 1 })
+        .lean(),
+      getCurrentCatalogVersion(),
+      StoreProduct.find({ storeId: user._id })
+        .select('_id masterProductId barcodes isDeleted')
+        .lean(),
+    ]);
+  }
+
   const existingBarcodeSet = new Set();
   const storeByMasterId = new Map();
+  const unlinkedStoreByBarcode = new Map();
 
   for (const storeProduct of storeProducts) {
     if (!storeProduct.isDeleted) {
       for (const barcode of storeProduct.barcodes || []) {
         existingBarcodeSet.add(barcode);
+        if (!storeProduct.masterProductId && !unlinkedStoreByBarcode.has(barcode)) {
+          unlinkedStoreByBarcode.set(barcode, storeProduct);
+        }
       }
     }
 
@@ -88,9 +214,19 @@ export async function syncMasterCatalog(userId) {
   const bulkOps = [];
   const opMeta = [];
   const deactivatedMasterProductIds = [];
+  const claimedUnlinkedStoreIds = new Set();
   let plannedAddedCount = 0;
   let plannedUpdatedBarcodesCount = 0;
   let maxFetchedVersion = lastSyncedVersion;
+
+  if (isSelectiveSync) {
+    for (const deactivated of deactivatedMasterDocs) {
+      if (deactivated.catalogVersion > maxFetchedVersion) {
+        maxFetchedVersion = deactivated.catalogVersion;
+      }
+      deactivatedMasterProductIds.push(deactivated._id.toString());
+    }
+  }
 
   for (const masterProduct of changedMasterProducts) {
     if (masterProduct.catalogVersion > maxFetchedVersion) {
@@ -100,7 +236,9 @@ export async function syncMasterCatalog(userId) {
     const masterIdStr = masterProduct._id.toString();
 
     if (masterProduct.isActive === false) {
-      deactivatedMasterProductIds.push(masterIdStr);
+      if (!isSelectiveSync) {
+        deactivatedMasterProductIds.push(masterIdStr);
+      }
       continue;
     }
 
@@ -128,6 +266,55 @@ export async function syncMasterCatalog(userId) {
         plannedUpdatedBarcodesCount += newBarcodes.length;
       }
       continue;
+    }
+
+    // In selective sync, if the store already has an active unlinked StoreProduct sharing
+    // a barcode with the selected MasterProduct, link it without overwriting store prices/metadata.
+    if (isSelectiveSync && masterBarcodes.length > 0) {
+      let matchingUnlinked = null;
+      for (const barcode of masterBarcodes) {
+        const candidate = unlinkedStoreByBarcode.get(barcode);
+        if (candidate && !claimedUnlinkedStoreIds.has(candidate._id.toString())) {
+          matchingUnlinked = candidate;
+          break;
+        }
+      }
+
+      if (matchingUnlinked) {
+        const newBarcodes = masterBarcodes.filter((barcode) => !existingBarcodeSet.has(barcode));
+        const updateDoc = {
+          $set: { masterProductId: masterProduct._id },
+        };
+        if (newBarcodes.length > 0) {
+          updateDoc.$addToSet = { barcodes: { $each: newBarcodes } };
+        }
+
+        bulkOps.push({
+          updateOne: {
+            filter: {
+              _id: matchingUnlinked._id,
+              storeId: user._id,
+              isDeleted: false,
+              masterProductId: null,
+            },
+            update: updateDoc,
+          },
+        });
+        opMeta.push({ type: 'link', barcodeCount: newBarcodes.length });
+
+        claimedUnlinkedStoreIds.add(matchingUnlinked._id.toString());
+        for (const barcode of newBarcodes) {
+          existingBarcodeSet.add(barcode);
+        }
+        storeByMasterId.set(masterIdStr, {
+          _id: matchingUnlinked._id,
+          masterProductId: masterProduct._id,
+          barcodes: [...(matchingUnlinked.barcodes || []), ...newBarcodes],
+          isDeleted: false,
+        });
+        plannedUpdatedBarcodesCount += newBarcodes.length;
+        continue;
+      }
     }
 
     const nonConflictingBarcodes = masterBarcodes.filter(
@@ -191,7 +378,7 @@ export async function syncMasterCatalog(userId) {
           if (!meta) continue;
           if (meta.type === 'insert') {
             addedCount = Math.max(0, addedCount - 1);
-          } else if (meta.type === 'update') {
+          } else if (meta.type === 'update' || meta.type === 'link') {
             updatedBarcodesCount = Math.max(0, updatedBarcodesCount - meta.barcodeCount);
           }
         }
@@ -211,6 +398,13 @@ export async function syncMasterCatalog(userId) {
   if (latestCatalogVersion !== user.lastSyncedCatalogVersion) {
     user.lastSyncedCatalogVersion = latestCatalogVersion;
     await user.save();
+  }
+
+  if (user.role === 'OWNER') {
+    await notifyAdminsOnStoreSync({
+      store: { _id: user._id, storeName: user.storeName },
+      catalogVersion: latestCatalogVersion,
+    });
   }
 
   const products = await StoreProduct.find({ storeId: user._id, isDeleted: false }).sort({

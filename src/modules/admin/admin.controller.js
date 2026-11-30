@@ -53,6 +53,20 @@ export const bulkApprovePendingReviews = asyncHandler(async (req, res) => {
   });
 });
 
+export const bulkRejectPendingReviews = asyncHandler(async (req, res) => {
+  const result = await adminService.bulkRejectPendingReviews(
+    req.body.reviewIds,
+    req.user.id,
+    req.body.reason
+  );
+
+  res.status(200).json({
+    success: true,
+    data: result,
+    message: `Bulk rejected ${result.rejectedCount} pending review(s) successfully`,
+  });
+});
+
 export const rejectPendingReview = asyncHandler(async (req, res) => {
   const review = await adminService.rejectPendingReview(req.params.id, req.user._id, req.body);
 

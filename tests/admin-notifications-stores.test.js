@@ -1053,6 +1053,345 @@ describe('Admin Stores Directory, Store-Attributed Pending Reviews & Persistent 
       assert.ok(updatedR1.resolvedMasterProductId);
       assert.ok(updatedR2.resolvedMasterProductId);
     });
+
+    it('auto-resolves duplicate barcodes against MasterProduct during list, single approve, and bulk-approve', async () => {
+      const admin = await createUser({
+        role: 'ADMIN',
+        email: 'autoresolve-admin@inventory.eg',
+        storeName: 'الإدارة',
+      });
+      const owner = await createUser({ role: 'OWNER', storeName: 'متجر الوفاء' });
+
+      await Counter.create({ _id: CATALOG_VERSION_COUNTER_ID, seq: 20 });
+
+      const existingMaster1 = await MasterProduct.create({
+        name: 'بيبسي 1 لتر',
+        category: 'مشروبات',
+        unit: 'لتر',
+        barcodes: ['622500100100'],
+        catalogVersion: 20,
+        isActive: true,
+      });
+      const existingMaster2 = await MasterProduct.create({
+        name: 'جهينة مانجو',
+        category: 'مشروبات',
+        unit: 'علبة',
+        barcodes: ['622500100200'],
+        catalogVersion: 20,
+        isActive: true,
+      });
+      const existingMaster3 = await MasterProduct.create({
+        name: 'أرز الضحى 1 كجم',
+        category: 'بقالة',
+        unit: 'كيلو',
+        barcodes: ['622500100300'],
+        catalogVersion: 20,
+        isActive: true,
+      });
+
+      // 1. listPendingReviews auto-resolves PENDING review whose barcode already exists in MasterProduct
+      const [dupForList, freshForList] = await PendingReview.create([
+        {
+          barcode: '622500100100',
+          suggestedNames: ['بيبسي قديم'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622500100999',
+          suggestedNames: ['منتج جديد تماماً'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+      ]);
+
+      const listRes = await requestJson(baseUrl, 'GET', '/api/admin/pending-reviews', {
+        token: admin.token,
+      });
+      assert.equal(listRes.status, 200);
+      assert.equal(listRes.body.data.pagination.total, 1);
+      assert.equal(listRes.body.data.items[0]._id, freshForList._id.toString());
+
+      const resolvedByList = await PendingReview.findById(dupForList._id).lean();
+      assert.equal(resolvedByList.status, 'APPROVED');
+      assert.equal(
+        String(resolvedByList.resolvedMasterProductId),
+        existingMaster1._id.toString()
+      );
+      assert.ok(resolvedByList.reviewedAt);
+
+      // 2. Single approvePendingReview auto-resolves when barcode already exists in MasterProduct
+      const dupForSingleApprove = await PendingReview.create({
+        barcode: '622500100200',
+        suggestedNames: ['عصير مانجو'],
+        submittedByStores: [owner.user._id],
+        submissionCount: 1,
+        status: 'PENDING',
+      });
+
+      const singleApproveRes = await requestJson(
+        baseUrl,
+        'POST',
+        `/api/admin/pending-reviews/${dupForSingleApprove._id.toString()}/approve`,
+        {
+          token: admin.token,
+          body: { name: 'اسم مقترح مكرر' },
+        }
+      );
+      assert.equal(singleApproveRes.status, 200);
+      assert.equal(singleApproveRes.body.data.review.status, 'APPROVED');
+      assert.equal(
+        singleApproveRes.body.data.review.resolvedMasterProductId,
+        existingMaster2._id.toString()
+      );
+      assert.equal(singleApproveRes.body.data.masterProduct._id, existingMaster2._id.toString());
+      // catalogVersion was NOT bumped because no new MasterProduct was created
+      assert.equal((await Counter.findById(CATALOG_VERSION_COUNTER_ID).lean()).seq, 20);
+      assert.equal(await MasterProduct.countDocuments({}), 3);
+
+      // 3. bulkApprovePendingReviews auto-resolves both pre-existing MasterProduct barcodes
+      //    AND duplicate barcodes created earlier inside the same bulk transaction
+      const dupForBulkExisting = await PendingReview.create({
+        barcode: '622500100300',
+        suggestedNames: ['أرز الضحى'],
+        submittedByStores: [owner.user._id],
+        submissionCount: 1,
+        status: 'PENDING',
+      });
+
+      // Simulate legacy duplicate PENDING reviews sharing the same new barcode inside one batch
+      await PendingReview.collection.dropIndex('barcode_1');
+      let sameBatchA;
+      let sameBatchB;
+      try {
+        [sameBatchA, sameBatchB] = await PendingReview.create([
+          {
+            barcode: '622500100777',
+            suggestedNames: ['بسكويت أهلاوي'],
+            category: 'سناكس',
+            unit: 'علبة',
+            submittedByStores: [owner.user._id],
+            submissionCount: 1,
+            status: 'PENDING',
+          },
+          {
+            barcode: '622500100777',
+            suggestedNames: ['بسكويت أهلاوي مكرر'],
+            category: 'سناكس',
+            unit: 'علبة',
+            submittedByStores: [owner.user._id],
+            submissionCount: 1,
+            status: 'PENDING',
+          },
+        ]);
+
+        const bulkRes = await requestJson(
+          baseUrl,
+          'POST',
+          '/api/admin/pending-reviews/bulk-approve',
+          {
+            token: admin.token,
+            body: {
+              reviewIds: [
+                dupForBulkExisting._id.toString(),
+                sameBatchA._id.toString(),
+                sameBatchB._id.toString(),
+              ],
+            },
+          }
+        );
+
+        assert.equal(bulkRes.status, 200);
+        assert.equal(bulkRes.body.data.approvedCount, 3);
+        assert.equal(bulkRes.body.data.skippedCount, 0);
+        assert.equal(bulkRes.body.data.masterProducts.length, 1);
+        assert.equal(bulkRes.body.data.catalogVersion, 21);
+
+        const createdMasterId = bulkRes.body.data.masterProducts[0]._id;
+        const [uExisting, uBatchA, uBatchB] = await Promise.all([
+          PendingReview.findById(dupForBulkExisting._id).lean(),
+          PendingReview.findById(sameBatchA._id).lean(),
+          PendingReview.findById(sameBatchB._id).lean(),
+        ]);
+
+        assert.equal(uExisting.status, 'APPROVED');
+        assert.equal(String(uExisting.resolvedMasterProductId), existingMaster3._id.toString());
+        assert.equal(String(uExisting.reviewedBy), admin.user._id.toString());
+
+        assert.equal(uBatchA.status, 'APPROVED');
+        assert.equal(String(uBatchA.resolvedMasterProductId), createdMasterId);
+        assert.equal(uBatchB.status, 'APPROVED');
+        assert.equal(String(uBatchB.resolvedMasterProductId), createdMasterId);
+        assert.equal(await MasterProduct.countDocuments({ barcodes: '622500100777' }), 1);
+      } finally {
+        await PendingReview.syncIndexes();
+      }
+    });
+
+    it('bulk-rejects matching PENDING reviews atomically via POST /api/admin/pending-reviews/bulk-reject', async () => {
+      const admin = await createUser({
+        role: 'ADMIN',
+        email: 'bulk-reject-admin@inventory.eg',
+        storeName: 'الإدارة',
+      });
+      const owner = await createUser({ role: 'OWNER', storeName: 'متجر البركة' });
+
+      const [p1, p2, p3, alreadyApproved, alreadyRejected] = await PendingReview.create([
+        {
+          barcode: '622800000001',
+          suggestedNames: ['منتج غير صالح 1'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622800000002',
+          suggestedNames: ['منتج غير صالح 2'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622800000003',
+          suggestedNames: ['منتج غير صالح 3'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'PENDING',
+        },
+        {
+          barcode: '622800000004',
+          suggestedNames: ['منتج موافق عليه'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'APPROVED',
+          resolvedMasterProductId: new mongoose.Types.ObjectId(),
+        },
+        {
+          barcode: '622800000005',
+          suggestedNames: ['منتج مرفوض سابقاً'],
+          submittedByStores: [owner.user._id],
+          submissionCount: 1,
+          status: 'REJECTED',
+          rejectionReason: 'سبب قديم',
+        },
+      ]);
+
+      // OWNER is forbidden (403)
+      const forbidden = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: owner.token,
+          body: { reviewIds: [p1._id.toString()] },
+        }
+      );
+      assert.equal(forbidden.status, 403);
+
+      // Validation errors: empty array, > 100 items, and reason > 300 chars -> 400
+      const emptyRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: admin.token,
+          body: { reviewIds: [] },
+        }
+      );
+      assert.equal(emptyRes.status, 400);
+
+      const tooManyIds = Array.from({ length: 101 }, () =>
+        new mongoose.Types.ObjectId().toString()
+      );
+      const tooManyRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: admin.token,
+          body: { reviewIds: tooManyIds },
+        }
+      );
+      assert.equal(tooManyRes.status, 400);
+
+      const longReasonRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: admin.token,
+          body: { reviewIds: [p1._id.toString()], reason: 'x'.repeat(301) },
+        }
+      );
+      assert.equal(longReasonRes.status, 400);
+
+      // Bulk reject p1, p2, alreadyApproved, alreadyRejected, and a missing ID with reason
+      const missingId = new mongoose.Types.ObjectId().toString();
+      const rejectWithReasonRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: admin.token,
+          body: {
+            reviewIds: [
+              p1._id.toString(),
+              p1._id.toString(),
+              p2._id.toString(),
+              alreadyApproved._id.toString(),
+              alreadyRejected._id.toString(),
+              missingId,
+            ],
+            reason: '  باركود غير صحيح  ',
+          },
+        }
+      );
+      assert.equal(rejectWithReasonRes.status, 200);
+      assert.equal(rejectWithReasonRes.body.data.rejectedCount, 2);
+
+      const [updatedP1, updatedP2, untouchedApproved, untouchedRejected] = await Promise.all([
+        PendingReview.findById(p1._id).lean(),
+        PendingReview.findById(p2._id).lean(),
+        PendingReview.findById(alreadyApproved._id).lean(),
+        PendingReview.findById(alreadyRejected._id).lean(),
+      ]);
+
+      assert.equal(updatedP1.status, 'REJECTED');
+      assert.equal(String(updatedP1.reviewedBy), admin.user._id.toString());
+      assert.ok(updatedP1.reviewedAt);
+      assert.equal(updatedP1.rejectionReason, 'باركود غير صحيح');
+
+      assert.equal(updatedP2.status, 'REJECTED');
+      assert.equal(String(updatedP2.reviewedBy), admin.user._id.toString());
+      assert.ok(updatedP2.reviewedAt);
+      assert.equal(updatedP2.rejectionReason, 'باركود غير صحيح');
+
+      // Already-resolved reviews remain untouched
+      assert.equal(untouchedApproved.status, 'APPROVED');
+      assert.equal(untouchedRejected.status, 'REJECTED');
+      assert.equal(untouchedRejected.rejectionReason, 'سبب قديم');
+
+      // Bulk reject p3 with omitted reason -> rejectionReason is null
+      const rejectNoReasonRes = await requestJson(
+        baseUrl,
+        'POST',
+        '/api/admin/pending-reviews/bulk-reject',
+        {
+          token: admin.token,
+          body: { reviewIds: [p3._id.toString()] },
+        }
+      );
+      assert.equal(rejectNoReasonRes.status, 200);
+      assert.equal(rejectNoReasonRes.body.data.rejectedCount, 1);
+
+      const updatedP3 = await PendingReview.findById(p3._id).lean();
+      assert.equal(updatedP3.status, 'REJECTED');
+      assert.equal(String(updatedP3.reviewedBy), admin.user._id.toString());
+      assert.ok(updatedP3.reviewedAt);
+      assert.equal(updatedP3.rejectionReason, null);
+    });
   });
 
   describe('Catalog Sync Preview, Selective Sync & Admin Sync Notifications', () => {

@@ -120,6 +120,78 @@ export async function backfillPendingReviewsFromUnlinkedStoreProducts() {
 }
 
 /**
+ * Finds any PENDING barcode reviews whose barcode already exists in MasterProduct.barcodes
+ * and automatically marks them APPROVED linked to that MasterProduct so already-existing
+ * master barcodes never clutter the pending queue.
+ *
+ * @returns {Promise<number>} Number of pending reviews auto-resolved
+ */
+export async function autoResolveDuplicatePendingReviews() {
+  const pendingReviews = await PendingReview.find({ status: 'PENDING' })
+    .select('_id barcode')
+    .lean();
+
+  if (pendingReviews.length === 0) {
+    return 0;
+  }
+
+  const pendingBarcodes = Array.from(
+    new Set(pendingReviews.map((review) => review.barcode).filter(Boolean))
+  );
+  if (pendingBarcodes.length === 0) {
+    return 0;
+  }
+
+  const existingMasters = await MasterProduct.find({ barcodes: { $in: pendingBarcodes } })
+    .select('_id barcodes')
+    .lean();
+
+  if (existingMasters.length === 0) {
+    return 0;
+  }
+
+  const masterIdByBarcode = new Map();
+  for (const master of existingMasters) {
+    for (const barcode of master.barcodes || []) {
+      if (!masterIdByBarcode.has(barcode)) {
+        masterIdByBarcode.set(barcode, master._id);
+      }
+    }
+  }
+
+  const reviewedAt = new Date();
+  const bulkOps = [];
+
+  for (const review of pendingReviews) {
+    const masterId = masterIdByBarcode.get(review.barcode);
+    if (!masterId) {
+      continue;
+    }
+
+    bulkOps.push({
+      updateOne: {
+        filter: { _id: review._id, status: 'PENDING' },
+        update: {
+          $set: {
+            status: 'APPROVED',
+            resolvedMasterProductId: masterId,
+            reviewedAt,
+            rejectionReason: null,
+          },
+        },
+      },
+    });
+  }
+
+  if (bulkOps.length === 0) {
+    return 0;
+  }
+
+  const res = await PendingReview.bulkWrite(bulkOps, { ordered: false });
+  return res.modifiedCount ?? bulkOps.length;
+}
+
+/**
  * Lists PENDING barcode reviews ordered by popularity (submissionCount DESC)
  * and oldest submission first (createdAt ASC), with optional storeId filtering
  * and populated store details for submittedByStores.
@@ -128,6 +200,7 @@ export async function backfillPendingReviewsFromUnlinkedStoreProducts() {
  */
 export async function listPendingReviews(query = {}) {
   await backfillPendingReviewsFromUnlinkedStoreProducts();
+  await autoResolveDuplicatePendingReviews();
 
   const page = query.page ?? 1;
   const limit = query.limit ?? 50;
@@ -315,55 +388,34 @@ export async function approvePendingReview(reviewId, payload, reviewerId) {
         throw new ApiError(409, `Review has already been ${review.status.toLowerCase()}`);
       }
 
-      let masterProduct;
+      let masterProduct = await MasterProduct.findOne({ barcodes: review.barcode }).session(
+        dbSession
+      );
 
-      if (payload.targetMasterProductId) {
-        masterProduct = await MasterProduct.findById(payload.targetMasterProductId).session(
-          dbSession
-        );
-        if (!masterProduct) {
-          throw new ApiError(404, 'Target master product not found');
-        }
+      if (!masterProduct) {
+        if (payload.targetMasterProductId) {
+          masterProduct = await MasterProduct.findById(payload.targetMasterProductId).session(
+            dbSession
+          );
+          if (!masterProduct) {
+            throw new ApiError(404, 'Target master product not found');
+          }
 
-        const conflictingMaster = await MasterProduct.findOne({
-          _id: { $ne: masterProduct._id },
-          barcodes: review.barcode,
-        })
-          .session(dbSession)
-          .select('_id')
-          .lean();
-
-        if (conflictingMaster) {
-          throw new ApiError(409, 'Barcode is already assigned to another master product');
-        }
-
-        const existingBarcodes = new Set(masterProduct.barcodes || []);
-        if (!existingBarcodes.has(review.barcode)) {
           masterProduct.barcodes = [...(masterProduct.barcodes || []), review.barcode];
+          masterProduct.catalogVersion = await getNextCatalogVersion({ session: dbSession });
+          await masterProduct.save({ session: dbSession });
+        } else {
+          const catalogVersion = await getNextCatalogVersion({ session: dbSession });
+          masterProduct = new MasterProduct({
+            name: payload.name,
+            category: payload.category ?? review.category ?? 'عام',
+            unit: payload.unit ?? review.unit ?? 'قطعة',
+            barcodes: [review.barcode],
+            catalogVersion,
+          });
+
+          await masterProduct.save({ session: dbSession });
         }
-
-        masterProduct.catalogVersion = await getNextCatalogVersion({ session: dbSession });
-        await masterProduct.save({ session: dbSession });
-      } else {
-        const conflictingMaster = await MasterProduct.findOne({ barcodes: review.barcode })
-          .session(dbSession)
-          .select('_id')
-          .lean();
-
-        if (conflictingMaster) {
-          throw new ApiError(409, 'Barcode already exists in the master catalog');
-        }
-
-        const catalogVersion = await getNextCatalogVersion({ session: dbSession });
-        masterProduct = new MasterProduct({
-          name: payload.name,
-          category: payload.category ?? review.category ?? 'عام',
-          unit: payload.unit ?? review.unit ?? 'قطعة',
-          barcodes: [review.barcode],
-          catalogVersion,
-        });
-
-        await masterProduct.save({ session: dbSession });
       }
 
       review.status = 'APPROVED';
@@ -432,33 +484,20 @@ export async function bulkApprovePendingReviews(reviewIds, reviewerId) {
         candidateBarcodes.length > 0
           ? await MasterProduct.find({ barcodes: { $in: candidateBarcodes } })
               .session(dbSession)
-              .select('barcodes')
+              .select('_id barcodes')
               .lean()
           : [];
 
-      const existingMasterBarcodes = new Set();
+      const masterIdByBarcode = new Map();
       for (const master of existingMasters) {
         for (const barcode of master.barcodes || []) {
-          existingMasterBarcodes.add(barcode);
+          if (!masterIdByBarcode.has(barcode)) {
+            masterIdByBarcode.set(barcode, master._id);
+          }
         }
       }
 
-      const seenBatchBarcodes = new Set();
-      const reviewsToApprove = [];
-
-      for (const review of validPendingReviews) {
-        if (existingMasterBarcodes.has(review.barcode) || seenBatchBarcodes.has(review.barcode)) {
-          skipped.push({
-            reviewId: review._id.toString(),
-            reason: 'Barcode already exists in the master catalog',
-          });
-          continue;
-        }
-        seenBatchBarcodes.add(review.barcode);
-        reviewsToApprove.push(review);
-      }
-
-      if (reviewsToApprove.length === 0) {
+      if (validPendingReviews.length === 0) {
         const currentVersion = await getCurrentCatalogVersion();
         result = {
           approvedCount: 0,
@@ -471,36 +510,49 @@ export async function bulkApprovePendingReviews(reviewIds, reviewerId) {
         return;
       }
 
-      // Increment catalogVersion once for the entire bulk-approved batch.
-      const catalogVersion = await getNextCatalogVersion({ session: dbSession });
+      // Increment catalogVersion once for the entire bulk-approved batch only when
+      // at least one new MasterProduct will be created.
+      const needsNewMaster = validPendingReviews.some(
+        (review) => !masterIdByBarcode.has(review.barcode)
+      );
+      const catalogVersion = needsNewMaster
+        ? await getNextCatalogVersion({ session: dbSession })
+        : await getCurrentCatalogVersion();
       const reviewedAt = new Date();
       const createdMasterProducts = [];
       const approvedReviews = [];
 
-      for (const review of reviewsToApprove) {
-        const productName =
-          review.suggestedNames?.find((n) => typeof n === 'string' && n.trim().length > 0)?.trim() ||
-          review.barcode;
+      for (const review of validPendingReviews) {
+        let resolvedMasterId = masterIdByBarcode.get(review.barcode);
 
-        const masterProduct = new MasterProduct({
-          name: productName,
-          category: review.category || 'عام',
-          unit: review.unit || 'قطعة',
-          barcodes: [review.barcode],
-          catalogVersion,
-          isActive: true,
-        });
-        await masterProduct.save({ session: dbSession });
+        if (!resolvedMasterId) {
+          const productName =
+            review.suggestedNames?.find((n) => typeof n === 'string' && n.trim().length > 0)?.trim() ||
+            review.barcode;
+
+          const masterProduct = new MasterProduct({
+            name: productName,
+            category: review.category || 'عام',
+            unit: review.unit || 'قطعة',
+            barcodes: [review.barcode],
+            catalogVersion,
+            isActive: true,
+          });
+          await masterProduct.save({ session: dbSession });
+
+          resolvedMasterId = masterProduct._id;
+          masterIdByBarcode.set(review.barcode, resolvedMasterId);
+          createdMasterProducts.push(masterProduct);
+        }
 
         review.status = 'APPROVED';
-        review.resolvedMasterProductId = masterProduct._id;
+        review.resolvedMasterProductId = resolvedMasterId;
         review.reviewedBy = reviewerId ?? null;
         review.reviewedAt = reviewedAt;
         review.rejectionReason = null;
         review.$where = { status: 'PENDING' };
         await review.save({ session: dbSession });
 
-        createdMasterProducts.push(masterProduct);
         approvedReviews.push(review);
       }
 
@@ -520,6 +572,40 @@ export async function bulkApprovePendingReviews(reviewIds, reviewerId) {
   }
 
   return result;
+}
+
+/**
+ * Bulk-rejects all matching PENDING barcode reviews in a single atomic updateMany operation,
+ * recording who rejected them, when, and the optional rejection reason.
+ *
+ * @param {string[]} reviewIds
+ * @param {import('mongoose').Types.ObjectId | string} reviewerId
+ * @param {string} [reason]
+ */
+export async function bulkRejectPendingReviews(reviewIds, reviewerId, reason) {
+  const uniqueReviewIds = Array.from(new Set(reviewIds.map(String)));
+  const reviewedAt = new Date();
+  const rejectionReason =
+    typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : null;
+
+  const updateResult = await PendingReview.updateMany(
+    {
+      _id: { $in: uniqueReviewIds },
+      status: 'PENDING',
+    },
+    {
+      $set: {
+        status: 'REJECTED',
+        reviewedBy: reviewerId ?? null,
+        reviewedAt,
+        rejectionReason,
+      },
+    }
+  );
+
+  return {
+    rejectedCount: updateResult.modifiedCount ?? 0,
+  };
 }
 
 /**

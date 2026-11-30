@@ -7,6 +7,7 @@ import {
   approveReviewSchema,
   broadcastUpdateSchema,
   bulkApproveReviewsSchema,
+  bulkRejectReviewsSchema,
   listPendingReviewsSchema,
   listStoresSchema,
   rejectReviewSchema,
@@ -39,6 +40,12 @@ router.post(
   '/pending-reviews/bulk-approve',
   validate(bulkApproveReviewsSchema),
   adminController.bulkApprovePendingReviews
+);
+
+router.post(
+  '/pending-reviews/bulk-reject',
+  validate(bulkRejectReviewsSchema),
+  adminController.bulkRejectPendingReviews
 );
 
 router.post(

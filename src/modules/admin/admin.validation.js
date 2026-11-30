@@ -99,6 +99,23 @@ export const bulkApproveReviewsSchema = {
   }),
 };
 
+export const bulkRejectReviewsSchema = {
+  body: z.object({
+    reviewIds: z
+      .array(objectIdSchema)
+      .min(1, 'At least one reviewId is required')
+      .max(100, 'Cannot bulk reject more than 100 reviews at once'),
+    reason: z.preprocess(
+      emptyStringToUndefined,
+      z
+        .string()
+        .trim()
+        .max(300, 'Rejection reason cannot exceed 300 characters')
+        .optional()
+    ),
+  }),
+};
+
 export const rejectReviewSchema = {
   params: z.object({
     id: objectIdSchema,
